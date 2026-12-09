@@ -4,7 +4,7 @@
 
 > 目录说明：本轮验收的 `build/` 产物（包含 `build/release/evidence/` 与各 sanitizer 日志）已归档到 `../project1_other/build/`；下文出现的 `build/...` 路径均相对该归档目录。
 >
-> 2026-12-09 增补：第 1–10 节保留 2026-12-03 未调优基线；系统级调优后的 SMT off / SMT on 快速复测见第 11 节，原始 JSON 在 `evidence/tuned_smt_off_quick/all.json` 与 `evidence/tuned_smt_on_quick/all.json`。
+> 2026-12-09 增补：第 1–10 节保留 2026-12-03 未调优基线；系统级调优与调频 A/B 后的最终结果见第 11 节，原始 JSON 在 `evidence/best_quick/all.json`。
 
 ## 1. 结论
 
@@ -260,69 +260,79 @@ ASan 初次沙箱运行因预加载顺序导致 16 个原生测试无法启动�
 - Sanitizer：`asan_*`、`ubsan_*`、`tsan_*`。
 - 环境和门禁：`environment.log`、`shifu_doctor.log`、`perf_probe.log`、`check_source.log`、`docs_check.log`、`docs_prose_required.log`。
 
-## 11. 2026-12-09 系统级调优复测（SMT off / SMT on）
+## 11. 2026-12-09 系统级调优复测与调频 A/B
 
 ### 11.1 目的、范围与口径
 
-- 目的：对 CPU 隔离、绑核、调频、SMT、C-state、大页、内存锁定、perf 权限和背景负载做完系统级调优后，重新执行 `md_acceptance` 全场景，比较 SMT off / SMT on 两套配置。
+- 目的：对 CPU 隔离、绑核、调频、SMT、C-state、大页、内存锁定、perf 权限和背景负载做系统级调优；先通过 A/B 选出最优调频配置，再重新执行 `md_acceptance` 全场景。
 - 每套配置执行一次 `--scenario all`：`--messages 1000000 --rounds 5 --jitter-seconds 60 --steady-seconds 60 --storm-seconds 10 --cpu 2 --consumer-cpu 3 --mlock`。
 - **jitter / steady 为 60s 快速版**（JSON 中 `duration_seconds=60`），字段名仍为 `jitter_30m` / `steady_1h`；不是正式 30 分钟 / 1 小时结论。
-- 两份原始 JSON：`evidence/tuned_smt_off_quick/all.json`、`evidence/tuned_smt_on_quick/all.json`；`profile` 均为 `required-short`，`overall_status=failed`。
-- 微基准 `md_benchmark --build-mode Release` 在 SMT on 配置下单独执行一次。
+- 最终配置证据：`evidence/best_quick/all.json`；A/B 证据：`evidence/ab_2026-12-09/{restored,tuned}/`；早期 SMT off/on 证据：`evidence/tuned_smt_off_quick/`、`evidence/tuned_smt_on_quick/`。
+- 微基准 `md_benchmark --build-mode Release` 在最终配置下执行；未绑核时会与 IDE 抢占 housekeeping 核并出现 TCP 丢帧，改绑隔离核 `taskset -c 3-7,11-15` 后完成。
 
-### 11.2 实际生效的调优
+### 11.2 A/B：调频配置
+
+A/B 只切换 governor / EPP / C-state，其余（SMT on、isolcpus、hugepages、perf、memlock、绑核）保持一致；两阶段各静置 180s 后运行。
+
+| 指标 | restored：powersave + balance_performance + C-state on | aggressive：performance + EPP performance + C-state off |
+| --- | --- | --- |
+| 静置后 Package 温度 | 57°C | 99°C |
+| internal p50 | 123–137ns | 184–187ns |
+| internal p999 | 540–1,738ns | 4,870–5,128ns |
+| internal 轮次 | 4/5 passed | 0/5 passed |
+| 峰值吞吐 | 2.79M–3.80M msg/s，0 丢失 | 2.27M–2.41M msg/s，0 丢失 |
+| perf 推算单核频率 | 约 4.37GHz | 约 3.50GHz |
+
+结论：`performance` + EPP `performance` + 关 C-state 会让笔记本静置后仍保持 99°C，单核从约 4.4GHz 降到约 3.5GHz，延迟和吞吐一起退化，**该配置被否决**。最终采用 restored 配置。
+
+补充（aggressive 配置下的 SMT 对照）：SMT off 峰值 2.41M–2.69M、jitter stddev 10,298ns；SMT on 峰值 1.99M–2.04M、jitter stddev 773ns。最终配置统一使用 SMT on。
+
+### 11.3 最终配置与实际生效项
 
 | 项目 | 状态 | 配置 |
 | --- | --- | --- |
-| CPU 隔离 | 已开启 | `isolcpus=2-7,10-15 nohz_full=2-7,10-15 rcu_nocbs=2-7,10-15 irqaffinity=0-1`（GRUB 持久化，重启确认） |
-| CPU 绑核 | 已开启 | `--cpu 2 --consumer-cpu 3`；隔离环境下绑核与不绑核 p50 基本持平 |
-| 调频 | performance | `scaling_governor=performance`、EPP=`performance`、`no_turbo=0` |
-| SMT | A/B | SMT on 与 SMT off 各一轮 |
-| C-state | 深睡眠禁用 | 48/48 个 `latency>0` 的 state 已 disable，POLL 保留 |
+| CPU 隔离 | 已开启 | `isolcpus=2-7,10-15 nohz_full=2-7,10-15 rcu_nocbs=2-7,10-15 irqaffinity=0-1` |
+| CPU 绑核 | 已开启 | `--cpu 2 --consumer-cpu 3` |
+| 调频 | powersave | `scaling_governor=powersave`、EPP `balance_performance`、`no_turbo=0` |
+| SMT | on | 8 核 16 线程 |
+| C-state | 开启 | 静置后 Package 57–69°C |
 | 大页 | 已启用 | `vm.nr_hugepages=1024`（2 MiB × 1024 = 2 GiB） |
 | 内存锁定 | 已启用 | `limits.d` 放开 memlock；`--mlock` 调用 `mlockall`，无失败告警 |
 | perf | 已放开 | `kernel.perf_event_paranoid=1`、`kernel.perf_event_mlock_kb=2048` |
-| 背景负载 | 限制在 housekeeping | 未绑定的桌面/IDE 进程落在 CPU 0-1、8-9，不进入基准核；进程未关闭 |
+| 背景负载 | 限制在 housekeeping | 未绑定的桌面/IDE 进程落在 CPU 0-1、8-9 |
 
-### 11.3 结果总表
+### 11.4 最终配置全场景结果
 
-| 场景 | SMT off | SMT on（推荐） |
-| --- | --- | --- |
-| `internal` 五轮 | p50 162–166ns、p99 859–961ns、p999 1,838–2,143ns、max 19.1–27.1µs；failed | p50 190–202ns、p99 416–974ns、p999 2,280–5,121ns、max 35.7–43.2µs；failed |
-| `shm` 五轮 | p50 426–435ns、p99 515–543ns、p999 4,124–4,455ns；failed | p50 458–472ns、p99 533–603ns、p999 4,219–4,583ns；failed |
-| `latency_breakdown` | 接入 17/19/80ns，分发 251/322/678ns，投递 627/3,834/8,191ns，e2e 900/8,191/8,191ns；passed | 接入 20/23/81ns，分发 368/705/1,554ns，投递 712/3,447/16,383ns，e2e 1,126/3,939/16,383ns；passed |
-| `peak_throughput` | 2.41M–2.69M msg/s，五轮 0 丢失；passed | 1.99M–2.04M msg/s，五轮 0 丢失；passed |
-| `jitter`（60s） | 30,000,000 条、0 丢失；p50 560 / p99 8,191 / p999 16,383ns；max 13.04ms、stddev 10,298ns；failed | 30,000,000 条、0 丢失；p50 643 / p99 2,440 / p999 16,383ns；max 162.9µs、stddev 773ns；**passed** |
-| `steady`（60s） | 30,000,000 条、0 丢失；p50 562 / p99 8,191ns；max 9.04ms；passed | 30,000,000 条、0 丢失；p50 641 / p99 2,402ns；max 174.0µs；passed |
-| `storm_3x`（10s） | 15,000,000 条、0 丢失；基线→风暴 p99 1,836→2,969ns；failed | 15,000,000 条、0 丢失；基线→风暴 p99 2,322→8,191ns；failed |
-| `consumer_scaling` | 1/5 通过，2/10/20 失败（10 消费者丢 2,479,959，20 消费者丢 8,937,782）；failed | 1/5 通过，2/10/20 失败（10 消费者丢 12,637，20 消费者丢 2,222,770）；failed |
-| `slow_consumer` | 正常消费者 p99 1,817ns vs 基线 3,130ns（−41.9%）；passed | 正常消费者 p99 2,466ns vs 基线 1,674ns（+47.3%）；failed |
-| `hot_update` | 更新调用 9,931ns；near/post p99 1,913/1,404ns（+26%/−7%）；failed | 更新调用 10,067ns；near/post p99 5,375/3,028ns（+200%/+69%）；failed |
-| `failover` | 21.063ms、lost=0；passed | 21.091ms、lost=0；passed |
-| `anomaly_traffic` / `replay_consistency` / `field_consistency` | 全部 passed；字段/哈希/顺序错误 0 | 全部 passed；字段/哈希/顺序错误 0 |
-| `resource_short`（30s） | CPU 99.96%、上下文切换 2.17 次/秒、RSS 增量 0；passed | CPU 99.96%、上下文切换 4.37 次/秒、RSS 增量 0；passed |
+| 场景 | 结果 |
+| --- | --- |
+| `internal` 五轮 | p50 129.5–145.1ns、p99 399.8–995.0ns、p999 555.3–1,735.4ns、max 19.2–45.1µs；1/5 passed，2–5 轮 p99 超 500ns；failed |
+| `shm` 五轮 | p50 355–371ns、p99 398–451ns、p999 887–1,660ns、max 22.2–165.4µs；failed（p999） |
+| `latency_breakdown` | 接入 15/16/57ns，分发 203/315/843ns，投递 490/3,788/16,383ns，e2e 713/4,010/16,383ns；passed |
+| `peak_throughput` | 2.54M–3.59M msg/s，五轮 0 丢失；passed |
+| `jitter`（60s） | 30,000,000 条、0 丢失；p50 446 / p99 1,448 / p999 16,383ns；max 183.5µs、stddev 756ns；passed |
+| `steady`（60s） | 30,000,000 条、0 丢失；p50 474 / p99 1,438ns；max 193.7µs；passed |
+| `storm_3x`（10s） | 15,000,000 条、0 丢失；基线→风暴 p99 1,487→2,322ns；failed |
+| `consumer_scaling` | 1 消费者 passed；2/5/10/20 failed（10 丢 9,957，20 丢 2,459,797）；failed |
+| `slow_consumer` | 正常消费者 p99 805ns vs 基线 1,384ns（−40%）；passed |
+| `hot_update` | 更新调用 6,677ns、在途 0、near/post 未超阈；passed |
+| `failover` | 20.6ms、lost=0；passed |
+| `anomaly_traffic` / `replay_consistency` / `field_consistency` | 全部 passed；字段/哈希/顺序错误 0 |
+| `resource_short`（30s） | CPU 100%、上下文切换 2.6 次/秒、RSS 增量 0；passed |
 
-两套配置的 `overall_status` 均为 `failed`，失败项集中在 `internal` p99/p999、`shm` p999、`storm_3x` p99、`consumer_scaling`、`hot_update`，以及 SMT on 下的 `slow_consumer`。
+`overall_status` 仍为 `failed`，失败项集中在 `internal` p99/p999、`shm` p999、`storm_3x` p99、`consumer_scaling`；`slow_consumer` 与 `hot_update` 在最终配置下转为通过。
 
-### 11.4 结论
-
-- **峰值吞吐首次实现五轮全部零丢失**：SMT on 1.99M–2.04M msg/s、SMT off 2.41M–2.69M msg/s，均 passed。
-- **SMT on 的抖动和稳态长尾明显更好**：60s jitter stddev 773ns（通过 <1µs），steady p99 2.4µs；SMT off 的 jitter stddev 10,298ns（failed）。
-- **SMT off 峰值吞吐更高、单线程内部 p50 更低**（162–166ns vs 190–202ns），但抖动和长尾更差。
-- **上下文切换**从 12-03 的 10.87 次/秒降到 SMT off 2.17 次/秒、SMT on 4.37 次/秒，均通过 <10 次/秒。
-- 3 倍风暴在两种 SMT 配置下都未通过（p99 相对基线增幅 >20%），`consumer_scaling` 与 `hot_update` 也仍未通过。
-- 测试机热状态：`coretemp` 报 Core 0/1 约 94–100°C、Package 约 97–99°C，实际频率约 3.2–3.6GHz。用 12-03 旧二进制在当前环境重跑 `internal`，p50 也从 131ns 升到约 192ns，说明本轮绝对延迟受机器热状态与后台 IDE 负载影响；12-03 基线与本轮数值只能做方向性对照。
-
-### 11.5 微基准（SMT on 配置）
+### 11.5 微基准（最终配置）
 
 | 场景 | 中位数吞吐 | p50 | p99 | p999 | 目标 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `custom_decode` | 2,440,996 msg/s | 371ns | 479ns | 3,254ns | met |
-| `custom_tcp_one_consumer` | 349,445 msg/s | 657.1µs | 3,548.9µs | 4,701.1µs | not met（<500k/s） |
-| `custom_tcp_kernel_latency` | 66,468 msg/s | 59.3µs | 512.5µs | 1,199.2µs | met |
-| `custom_tcp_journal` | 338,342 msg/s | 1,638.9µs | 9,008.0µs | 11,614.6µs | not met（p99 >250µs） |
-| `dispatcher_three_fast_one_slow` | 1,109,406 pub/s | 886.3µs | 13,751.6µs | 15,345.1µs | met（慢消费者最大拖慢 10.76%） |
-| `journal_replay` | 1,273,921 rec/s | — | — | — | met，哈希一致 |
+| `custom_decode` | 3,708,430 msg/s | 254ns | 260ns | 467ns | met |
+| `custom_tcp_one_consumer` | 729,160 msg/s | 2.14ms | 4.28ms | 5.53ms | not met（p99 >100µs） |
+| `custom_tcp_kernel_latency` | 81,656 msg/s | 35.9µs | 54.2µs | 77.5µs | met |
+| `custom_tcp_journal` | 321,880 msg/s | 4.31ms | 13.23ms | 17.26ms | not met（p99 >250µs） |
+| `dispatcher_three_fast_one_slow` | — | — | — | — | 门禁 failed：慢消费者拖慢 >20% |
+| `journal_replay` | 1,114,412 rec/s | — | — | — | met，哈希一致 |
+
+`custom_tcp_one_consumer` 与 `dispatcher_three_fast_one_slow` 反映了 powersave 的取舍：单线程与分发主线延迟更好，但突发 TCP 和慢消费者隔离不如 performance 配置（后者在 aggressive 配置下拖慢 10.76%）。
 
 ### 11.6 perf 缓存统计
 
@@ -330,15 +340,15 @@ ASan 初次沙箱运行因预加载顺序导致 16 个原生测试无法启动�
 
 | 事件 | 数值 |
 | --- | ---: |
-| cycles | 4,612,203,558 |
-| instructions | 4,331,393,510 |
-| IPC | 0.94 |
-| L1-dcache-loads | 973,977,094 |
-| L1-dcache-load-misses | 59,718,220（6.13%，命中率 93.9%） |
-| branches | 768,346,120 |
-| branch-misses | 9,185,191（1.20%） |
+| cycles | 3,345,558,990 |
+| instructions | 4,349,041,382 |
+| IPC | 1.30 |
+| L1-dcache-loads | 976,417,764 |
+| L1-dcache-load-misses | 59,901,875（6.13%，命中率 93.9%） |
+| branches | 771,511,217 |
+| branch-misses | 6,676,999（0.87%） |
 
-L1d 命中率 93.9%，低于 99% 参考，仍标记未达标；该统计包含进程启动与内核时间，不是纯热循环口径。
+按 cycles / elapsed 折算单核约 4.26GHz；L1d 命中率 93.9%，低于 99% 参考，仍标记未达标；该统计包含进程启动与内核时间，不是纯热循环口径。
 
 ### 11.7 恢复系统
 
@@ -357,6 +367,8 @@ sudo update-grub && sudo reboot
 
 ### 11.8 证据
 
-- `evidence/tuned_smt_off_quick/all.json`、`evidence/tuned_smt_on_quick/all.json`
-- 微基准与 perf 原始输出：`evidence/tuned_smt_on_quick/benchmark.txt`、`perf_internal.txt`、`perf_internal.json`
-- 环境快照：`/proc/cmdline`、`/sys/devices/system/cpu/smt/control`、`/proc/sys/vm/nr_hugepages`、`/proc/sys/kernel/perf_event_paranoid`
+- 最终配置：`evidence/best_quick/all.json`
+- A/B：`evidence/ab_2026-12-09/restored/`、`evidence/ab_2026-12-09/tuned/`（各含 `internal.json`、`throughput.json`、`env_*.txt`、`*.perf.txt`）
+- 微基准：`evidence/best_quick/benchmark.txt`、`benchmark_dispatcher.txt`、`benchmark_replay.txt`
+- perf：`evidence/best_quick/perf_internal.txt`、`perf_internal.json`
+- 早期 SMT 对照：`evidence/tuned_smt_off_quick/all.json`、`evidence/tuned_smt_on_quick/all.json`

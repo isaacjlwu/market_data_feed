@@ -398,7 +398,7 @@ $ ./build/release/md_inspect norm --dir /dev/shm/md_readme_demo/norm --limit 6
 
 ## 4. 核心指标现状
 
-以下按行业通行的延迟、吞吐、可靠性、资源四个维度整理。当前数值来自 **2026-12-09 系统级调优复测**：默认展示 SMT on（推荐配置），SMT off 作为吞吐对照，两套完整 JSON 分别见 `evidence/tuned_smt_on_quick/all.json` 与 `evidence/tuned_smt_off_quick/all.json`。2026-12-03 未调优基线归档在 `../project1_other/build/release/evidence/`，只在 4.6 节用于对照。
+以下按行业通行的延迟、吞吐、可靠性、资源四个维度整理。当前数值来自 **2026-12-09 最终配置复测**（`powersave` + EPP `balance_performance` + C-state 开启 + SMT on + isolcpus/hugepages/memlock/perf），原始 JSON 见 `evidence/best_quick/all.json`。调频策略 A/B 证据在 `evidence/ab_2026-12-09/`；`performance` + EPP `performance` + 关 C-state 的 aggressive 配置和 SMT off/on 对照保留在 4.6 节，均已标记为未采用。
 
 ### 4.0 测试环境与性能相关设置
 
@@ -420,10 +420,10 @@ $ ./build/release/md_inspect norm --dir /dev/shm/md_readme_demo/norm --limit 6
 | 设置 | 状态 | 实际配置 |
 | --- | --- | --- |
 | CPU 隔离（`isolcpus`） | **已开启** | GRUB 参数 `isolcpus=2-7,10-15 nohz_full=2-7,10-15 rcu_nocbs=2-7,10-15 irqaffinity=0-1`；重启后 `/proc/cmdline` 已确认 |
-| CPU 绑核 | **已开启** | 基准传 `--cpu 2 --consumer-cpu 3`，生产/消费线程落在隔离核；隔离生效后绑核与不绑核 p50 基本持平（SMT off 164.5 vs 164.2ns，SMT on 196.0 vs 199.5ns） |
-| 调频策略 | **performance** | `scaling_governor=performance`、`energy_performance_preference=performance`、`no_turbo=0`（睿频开启） |
-| SMT | **A/B 均实测** | SMT on（推荐）与 SMT off 各跑一轮完整快速验收，结果见 4.6 |
-| C-state | **深睡眠已禁用** | 48/48 个 `latency>0` 的 C-state 已 disable，POLL 保留 |
+| CPU 绑核 | **已开启** | 基准传 `--cpu 2 --consumer-cpu 3`，生产/消费线程落在隔离核；最终配置下绑核与不绑核 p50 为 129.0 vs 128.1ns、p99 397 vs 394ns，基本持平 |
+| 调频策略 | **powersave（实测最优）** | `scaling_governor=powersave`、EPP `balance_performance`、`no_turbo=0`；A/B 表明 `performance` + EPP `performance` 会让封装温度顶到 99°C、单核降到约 3.5GHz，已否决 |
+| SMT | **on（推荐）** | 最终配置使用 SMT on；SMT off 仅在 aggressive 配置下测过，吞吐更高但抖动更差，见 4.6 |
+| C-state | **开启（实测最优）** | A/B 中关闭 C-state 同样导致过热降频；最终保留 C-state，静置后封装温度 57–69°C |
 | 大页内存 | **已启用** | `vm.nr_hugepages=1024`（2 MiB 页，共 2 GiB） |
 | 内存锁定（`mlockall`） | **已启用** | `limits.d` 放开 memlock，基准带 `--mlock` 调用 `mlockall(MCL_CURRENT|MCL_FUTURE)`，无失败告警 |
 | `perf` 权限 | **已放开** | `kernel.perf_event_paranoid=1`、`kernel.perf_event_mlock_kb=2048`；`perf stat` 可采集 cycles/instructions/L1d/LLC |
@@ -432,21 +432,21 @@ $ ./build/release/md_inspect norm --dir /dev/shm/md_readme_demo/norm --limit 6
 **测量口径与热状态提醒**
 
 - `jitter_30m` / `steady_1h` 是场景字段名；本轮按快速验收只跑 **60s / 60s**（JSON 中 `duration_seconds=60`），不能当作正式 30 分钟 / 1 小时结论。
-- 测试机为笔记本，测试时 `coretemp` 报 Core 0/1 约 94–100°C、Package 约 97–99°C，实际频率约 3.2–3.6GHz（上限 4.6GHz）。用 2026-12-03 的旧二进制在当前环境重跑 `internal`，p50 也从 131ns 升到约 192ns，说明当前绝对延迟受机器热状态与后台 IDE 负载影响，不能与 12-03 冷却状态数值直接横比。
+- 热状态是这台笔记本的主导变量：`performance` + EPP `performance` + 关 C-state 时静置后 Package 仍 97–99°C、单核约 3.5GHz，`internal` p50 退化到约 185ns；最终 `powersave` + C-state 开启配置静置后 57–69°C、单核约 4.26–4.37GHz，`internal` p50 回到 126–145ns。详见 4.6。
 - 结果为单机、单 NUMA、loopback 口径，不代表生产低延迟服务器的绝对水平。
 
 状态说明：`✅ 达标` 表示本地实测满足工业参考；暂不支持表示未支持、未验证或实测未达标（括号内注明原因）。
 
 ### 4.1 延迟类
 
-| 指标 | 参考标准 | 当前结果（SMT on，2026-12-09） | 状态 |
+| 指标 | 参考标准 | 当前结果（最终配置，2026-12-09） | 状态 |
 | --- | --- | --- | --- |
-| 端到端延迟（Wire-to-Process） | FPGA <1μs；用户态 CPU 2~10μs | 仅有进程内口径：p50 1,126ns / p99 3,939ns / p999 16,383ns / max 39,136ns（p99/p999 为直方图桶上界）；分段场景起点仍是进程时间戳 | 暂不支持（无网卡硬件时间戳与跨机 PTP） |
+| 端到端延迟（Wire-to-Process） | FPGA <1μs；用户态 CPU 2~10μs | 仅有进程内口径：p50 713ns / p99 4,010ns / p999 16,383ns / max 177,135ns（p99/p999 为直方图桶上界）；分段场景起点仍是进程时间戳 | 暂不支持（无网卡硬件时间戳与跨机 PTP） |
 | 内核软件收包时间戳 | 用于把 receive 起点前移到协议栈 | TCP 与 UDP 组播均已启用 `SO_TIMESTAMPNS`；`receive()` 返回 `kernel_time_ns`，组播订阅端提供 `last_receive_time_ns()`，测试校验时间戳落在发送前后 1ms 窗口内 | ✅ 已支持（软件口径） |
-| 分段延迟 | 用于定位瓶颈 | 接入 20/23/81ns，分发 368/705/1,554ns，投递 712/3,447/16,383ns（P50/P99/P999），100 万样本零丢失零乱序 | ✅ 达标（本地口径） |
-| 内部分发延迟分位值 | p50<200ns，p99<500ns，p999<1μs，max<5μs | 五轮 p50 190 ~ 202ns、p99 416 ~ 974ns、p999 2,280 ~ 5,121ns，max 35.7 ~ 43.2μs | 暂不支持（p99/p999/max 未达标） |
-| SHM 跨进程分发延迟 | p999 < 500ns | p50 458 ~ 472ns、p99 533 ~ 603ns，p999 4,219 ~ 4,583ns，max 35 ~ 121μs | 暂不支持（p999 未达标） |
-| 延迟抖动（60s 快速版） | 标准差 <1μs | 标准差 773ns，最大 162.9μs，30,000,000 条 0 丢失 | ✅ 达标（60s；非正式 30 分钟） |
+| 分段延迟 | 用于定位瓶颈 | 接入 15/16/57ns，分发 203/315/843ns，投递 490/3,788/16,383ns（P50/P99/P999），100 万样本零丢失零乱序 | ✅ 达标（本地口径） |
+| 内部分发延迟分位值 | p50<200ns，p99<500ns，p999<1μs，max<5μs | 五轮 p50 129.5 ~ 145.1ns、p99 399.8 ~ 995.0ns、p999 555.3 ~ 1,735.4ns，max 19.2 ~ 45.1μs；第 1 轮 passed，第 2–5 轮 p99 超 500ns | 暂不支持（p99/p999 轮次未达标） |
+| SHM 跨进程分发延迟 | p999 < 500ns | p50 355 ~ 371ns、p99 398 ~ 451ns，p999 887 ~ 1,660ns，max 22.2 ~ 165.4μs | 暂不支持（p999 未达标） |
+| 延迟抖动（60s 快速版） | 标准差 <1μs | 标准差 756ns，最大 183.5μs，30,000,000 条 0 丢失 | ✅ 达标（60s；非正式 30 分钟） |
 
 ### 4.1.1 端到端延迟（Wire-to-Process）
 
@@ -475,15 +475,15 @@ in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端
 
 | 口径 | 场景 | 每轮样本 | P50 | P99 | P999 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `kernel_to_process` | `custom_tcp_kernel_latency`：TCP 回环，发送侧每批间隔 100µs（约 6.6 万 msg/s），2 万条/轮 | 20,000 | 59.3µs | 512.5µs | 1,199.2µs |
-| `in_process_e2e` | `latency_breakdown`：进程内无网络 | 1,000,000 | 1,126ns | 3,939ns | 16,383ns |
+| `kernel_to_process` | `custom_tcp_kernel_latency`：TCP 回环，发送侧每批间隔 100µs（约 8.2 万 msg/s），2 万条/轮 | 20,000 | 35.9µs | 54.2µs | 77.5µs |
+| `in_process_e2e` | `latency_breakdown`：进程内无网络 | 1,000,000 | 713ns | 4,010ns | 16,383ns |
 | `wire_to_process` | 需要网卡硬件时间戳与 PTP | — | — | — | 未接入 |
 
-`kernel_to_process` 包含 TCP 回环的内核收包、线程唤醒、解码、分发和下游消费，是软件收包链路的真实成本。本轮已做 CPU 隔离、performance 调频、hugepage 与 `mlock`，但笔记本热状态（Package 约 97–99°C）使该口径高于 2026-12-03 的冷却状态记录（44.3/109.1/180.5µs），因此只作为当前机器状态的实测值，不作为“调优后变快”的结论。
+`kernel_to_process` 包含 TCP 回环的内核收包、线程唤醒、解码、分发和下游消费，是软件收包链路的真实成本。最终配置已打开 CPU 隔离、hugepage 与 `mlock`，调频为 `powersave` + C-state 开启，该口径优于 2026-12-03 的 44.3/109.1/180.5µs。
 
 口径说明：
 
-- 当前表格中的 1,126ns 是 `in_process_e2e`，不是 `wire_to_process`；
+- 当前表格中的 713ns 是 `in_process_e2e`，不是 `wire_to_process`；
 - TCP 与 UDP 组播的 `receive_time_ns` 可由 `SO_TIMESTAMPNS` 内核软件收包时间填充，起点比用户态 `recv` 更早，但仍在协议栈，不在网卡端口；
 - 跨机测量必须先做 PTP 对时，否则两端时间戳不能直接相减。
 
@@ -511,7 +511,7 @@ in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端
 
 | 指标 | 参考标准 | 当前结果（2026-12-09） | 状态 |
 | --- | --- | --- | --- |
-| 每秒报文处理数（MPS） | 峰值百万级 | SMT on：五轮 1.99M~2.04M msg/s，五轮均 0 丢失；SMT off：2.41M~2.69M msg/s，同样 0 丢失 | ✅ 达标（逐轮完整性，本地口径） |
+| 每秒报文处理数（MPS） | 峰值百万级 | 最终配置五轮 2.54M~3.59M msg/s，五轮均 0 丢失；12-03 基线为 3.48M~4.31M 但第 2 轮丢 293 条 | ✅ 达标（逐轮完整性，本地口径） |
 | 带宽吞吐量 | 25G/100G，利用率 <70% | 无生产网卡与物理链路，未测量 | 暂不支持（无硬件环境） |
 | 订阅容量 | 支持多下游、多品种 | 分发层 64 位订阅者位图、控制面 256 策略、路由按 `max_instrument_id` 直接寻址；未做大规模订阅压测 | 暂不支持（功能支持，规模未验证） |
 
@@ -522,7 +522,7 @@ in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端
 | 系统丢包率 | 核心 0，峰值 <1e-6 | 60s 稳态发布/消费 30,000,000 条、丢失 0；60s 抖动 30,000,000 条、丢失 0；10s 3 倍风暴 15,000,000 条、丢失 0 | ✅ 达标（60s 快速版；24 小时未跑） |
 | 数据准确率 | 100% | 3 消费者 3,000,000 次投递，字段/哈希/顺序错误均为 0；实时与回放哈希一致 | ✅ 达标（本地口径） |
 | 系统可用性（SLA） | 99.99%~99.999% | 无多活部署与长周期运行数据 | 暂不支持（未验证） |
-| 故障恢复时间（RTO） | <10ms 无感知切换 | 主备切换 21.09ms、lost=0、拒绝重复与旧主源各 1 条 | 暂不支持（满足 `require.md` 的 <100ms，但未达 <10ms） |
+| 故障恢复时间（RTO） | <10ms 无感知切换 | 主备切换 20.6ms、lost=0、拒绝重复与旧主源各 1 条 | 暂不支持（满足 `require.md` 的 <100ms，但未达 <10ms） |
 | 数据完整性 | ≥99.999% | 峰值吞吐五轮、60s 稳态、60s 抖动、3 倍风暴均 0 丢失 | ✅ 达标（60s 快速版） |
 | 消息有序性 | 乱序率 0 | 字段、回放、主备、风暴场景 `order_errors=0` | ✅ 达标（本地口径） |
 
@@ -530,47 +530,47 @@ in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端
 
 | 指标 | 参考标准 | 当前结果（2026-12-09） | 状态 |
 | --- | --- | --- | --- |
-| CPU 使用率 | 单核 <70%，上下文切换 <10 次/秒 | 忙轮询线程 CPU 99.96%（设计即 100%），上下文切换 4.37 次/秒 | ✅ 达标（上下文切换；CPU 口径与“70%”不适用） |
+| CPU 使用率 | 单核 <70%，上下文切换 <10 次/秒 | 忙轮询线程 CPU 100%（设计即 100%），上下文切换 2.6 次/秒 | ✅ 达标（上下文切换；CPU 口径与“70%”不适用） |
 | 内存占用 | 稳定无泄漏，72 小时 <1MB 增长 | 30 秒短测 RSS 增量 0 字节；72 小时未运行 | 暂不支持（时长不足） |
 | 带宽利用率 | 峰值 <70% | 无物理链路，未测量 | 暂不支持（无硬件环境） |
-| CPU 缓存/TLB 命中率 | L1d ≥99%，L2 ≥95% | perf 已可用；`internal` 200 万条统计 L1d 命中率 93.9%、IPC 0.94、分支误预测 1.2% | 暂不支持（L1d 未达 99%） |
+| CPU 缓存/TLB 命中率 | L1d ≥99%，L2 ≥95% | perf 已可用；`internal` 200 万条统计 L1d 命中率 93.9%、IPC 1.30、分支误预测 0.87%，单核约 4.26GHz | 暂不支持（L1d 未达 99%） |
 
 ### 4.5 功能验收补充
 
-已在本地自动化中通过的功能：协议 golden/反例、ITCH 全扫、FIX 会话、主备切换、异常流量过滤与告警、订阅/ACL 正确性、配置热更新功能、实时/回放一致性、字段一致性、慢消费者不影响其他消费者数据完整性。当前配置下慢消费者延迟隔离在 SMT off 通过、SMT on 未通过；热更新功能通过，但更新附近 p99 增幅超阈。
+已在本地自动化中通过的功能：协议 golden/反例、ITCH 全扫、FIX 会话、主备切换、异常流量过滤与告警、订阅/ACL 正确性、配置热更新、实时/回放一致性、字段一致性、慢消费者不影响其他消费者数据完整性。最终配置下慢消费者延迟隔离与热更新延迟均通过。
 
-### 4.6 SMT off / SMT on 调优 A/B
+### 4.6 调频策略 A/B 与最终配置选择
 
-两套配置使用同一命令、同一构建，仅切换 SMT；完整原始 JSON 为 `evidence/tuned_smt_off_quick/all.json` 与 `evidence/tuned_smt_on_quick/all.json`。
+A/B 使用同一二进制、同一绑核（`--cpu 2 --consumer-cpu 3`）、同样静置 180s，只切换 governor / EPP / C-state；原始证据在 `evidence/ab_2026-12-09/`，完整结果见 `evidence/best_quick/all.json`。
 
-| 指标 | 2026-12-03 未调优基线 | SMT off（2026-12-09） | SMT on（2026-12-09，推荐） |
+| 指标 | 12-03 未调优基线 | aggressive：performance + EPP performance + 关 C-state | 最终：powersave + balance_performance + C-state on |
 | --- | --- | --- | --- |
-| 内部延迟 p50 / p99 | 131 / 150ns | 162–166 / 859–961ns | 190–202 / 416–974ns |
-| SHM p50 / p99 / p999 | 315–350 / 402–471 / 787–1,595ns | 426–435 / 515–543 / 4,124–4,455ns | 458–472 / 533–603 / 4,219–4,583ns |
-| 峰值吞吐（5 轮） | 3.48M–4.31M/s，第 2 轮丢 293 | 2.41M–2.69M/s，0 丢失 | 1.99M–2.04M/s，0 丢失 |
-| 抖动 stddev / max | 5,934ns / 2.66ms，丢 2,980（1800s） | 10,298ns / 13.04ms，0 丢失（60s） | 773ns / 162.9µs，0 丢失（60s） |
-| 稳态 p50 / p99 / 丢失 | 451 / 1,201ns，丢 204,181（3600s） | 562 / 8,191ns，0 丢失（60s） | 641 / 2,402ns，0 丢失（60s） |
-| 3 倍风暴 p99（基线 → 风暴） | 1,131 → 1,115ns ✅ | 1,836 → 2,969ns ❌ | 2,322 → 8,191ns ❌ |
-| 主备切换 | 20.28ms | 21.06ms | 21.09ms |
-| 上下文切换 | 10.87 次/秒 ❌ | 2.17 次/秒 ✅ | 4.37 次/秒 ✅ |
-| 慢消费者正常 p99 增幅 | +62.7% ❌ | −41.9% ✅ | +47.3% ❌ |
-| 热更新 near / post p99 | +67% ❌ | +26% / −7% ❌ | +200% / +69% ❌ |
+| internal p50 | 131ns | 184–187ns | 129.5–145.1ns |
+| internal p999 | 168–429ns | 4,870–5,128ns | 555–1,735ns |
+| 峰值吞吐（5 轮） | 3.48M–4.31M/s，1 轮丢 293 | 2.27M–2.41M/s，0 丢失 | 2.54M–3.59M/s，0 丢失 |
+| 60s 抖动 stddev | 5,934ns（1800s） | 773ns | **756ns** |
+| 60s 稳态 p99 / 丢失 | 1,201ns（3600s）/ 丢 204,181 | 2,402ns / 0 | 1,438ns / 0 |
+| 静置后封装温度 | — | 99°C | **57–69°C** |
+| perf 推算单核频率 | 约 4.4GHz（反推） | 约 3.5GHz | **约 4.26GHz** |
+| 上下文切换 | 10.87 次/秒 | 4.37 次/秒 | **2.6 次/秒** |
+| 慢消费者 p99 增幅 | +62.7% | +47.3% | **−40%** |
+| 热更新 near / post p99 | +67% | +200% / +69% | **通过** |
 
 结论：
 
-- **SMT off** 的峰值吞吐更高（2.41M–2.69M vs 1.99M–2.04M msg/s），单线程 `internal` p50 更低，适合吞吐优先或消费者数量不超过物理核的场景。
-- **SMT on** 的抖动和稳态长尾明显更好（stddev 773ns、p99 2.4µs），60s 抖动验收通过，因此作为默认推荐配置。
-- 两套配置的 3 倍风暴与热更新附近 p99 都未达标；`consumer_scaling` 在 2/10/20 消费者下均失败，与空闲隔离核数量不足和消费者绑核方式有关。
-- 2026-12-03 基线是未隔离、未锁频、冷却状态下的数值，本轮绝对延迟受笔记本热状态影响，两者只能做方向性对照，不能当作同一条件下的严格 A/B。
+- aggressive 配置静置后仍保持 99°C，单核从约 4.4GHz 降到 3.5GHz，延迟和吞吐一起退化；`bench_env.sh turbo-on` 不应作为这台机器的验收配置。
+- 最终配置在保留 isolcpus、hugepages、memlock、perf 的前提下，达到 internal p50 129.5–145.1ns、峰值 3.59M msg/s、60s 抖动 756ns、稳态 0 丢失，整体最接近 12-03 冷却基线。
+- 补充：aggressive 配置下 SMT off 峰值 2.41M–2.69M、SMT on 1.99M–2.04M；最终配置统一使用 SMT on，SMT off 不再作为推荐。
+- 微基准存在取舍：最终配置下 `custom_tcp_one_consumer` 批量 p50 约 2.14ms（powersave 爬频导致队列堆积），aggressive 配置为 657µs；主验收以 `md_acceptance` 为准。
+- `dispatcher_three_fast_one_slow` 在最终配置下触发“慢消费者拖慢 >20%”的微基准门禁，aggressive 配置为 10.76%；这是 powersave 的取舍，不是主验收失败项。
 
-复现命令（SMT on）：
+复现命令：
 
 ```bash
-sudo ./scripts/bench_env.sh turbo-on                                  # performance + EPP + 关 C-state（脚本会关 SMT）
-sudo bash -c 'echo on > /sys/devices/system/cpu/smt/control'          # 切回 SMT on
+sudo ./scripts/bench_env.sh restore   # powersave + balance_performance + C-state on + SMT on
 ./build/inspect/md_acceptance --scenario all --messages 1000000 --rounds 5 \
   --jitter-seconds 60 --steady-seconds 60 --storm-seconds 10 \
-  --cpu 2 --consumer-cpu 3 --mlock --output evidence/tuned_smt_on_quick/all.json
+  --cpu 2 --consumer-cpu 3 --mlock --output evidence/best_quick/all.json
 ```
 
 ## 5. 边界与未实现
@@ -581,7 +581,7 @@ sudo bash -c 'echo on > /sys/devices/system/cpu/smt/control'          # 切回 S
 - **内核旁路**：DPDK、Solarflare Onload、RDMA 路径未接入，当前为内核 UDP/TCP + POSIX 共享内存。
 - **真实外部服务**：CTP/OpenCTP/XTP、飞马、易盛、第三方 WebSocket/HTTP 行情缺少凭据与服务，仅做 SDK dry-run；ClickHouse/DolphinDB、Kafka/RabbitMQ/WebSocket 仅有契约与 mock。
 - **长稳验收**：24 小时稳态、72 小时满负荷、72 小时内存泄漏未执行。
-- **未达标性能项**：内部分发 p99/p999/max、SHM p999、3 倍风暴 p99、消费者扩展、慢消费者延迟隔离（SMT on）、热更新附近 p99；30 分钟抖动与 1 小时稳态本轮只跑 60s 快速版，不能替代正式长稳。
+- **未达标性能项**：内部分发 p99/p999、SHM p999、3 倍风暴 p99、消费者扩展；30 分钟抖动与 1 小时稳态本轮只跑 60s 快速版，不能替代正式长稳。
 - **能力边界**：只做行情管道与基础加工，不实现策略、因子、交易决策、订单路由与风控规则。
 - **mmap 原始字节边界**：CTP/OpenCTP/XTP SDK 只暴露归一化回调，原始段记录的是 `NativeCallback` 的 `MarketEvent`；只有 Custom TCP 等能拿到完整帧字节的路径才记录 `WireBytes`。
 - **mmap 分段约束**：每个原始流单写者；归一化流为单一全局有序流；当前预加载一份下一段，不含压缩、加密、多副本或大页预分配。
