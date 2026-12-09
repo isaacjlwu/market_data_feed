@@ -2,7 +2,7 @@
 
 面向低延迟交易链路的行情基础设施：从多源行情接入、协议解码与归一化，到订单簿/聚合加工，再通过共享内存、UDP 组播和 TCP 可靠通道分发，并配套异步落盘、热缓存、快照恢复、回放、指标与告警。
 
-代码按 `ingest / preprocess / distribution / storage / control` 五层组织，`apps` 只做组装与压测入口，`tests` 提供功能、协议 golden、传输与架构门禁。
+代码按 `ingest / preprocess / distribution / storage / control` 分为五层；`apps/` 只负责把各层组装成可执行程序，并提供验收与压测入口；`tests/` 覆盖功能测试、协议 golden（固定样本回归）、传输测试和架构门禁。
 
 ## 1. 架构总览
 
@@ -16,10 +16,10 @@
 └────────────────┘   └────┬─────┘   └────────────┘   └──────────────┘   └──────────────────┘
                           │                                              │
                           ▼                                              ▼
-                    ┌──────────────────────────────────────────────────────────┐
+                    ┌─────────────────────────────────────────────────────────────────────────┐
                     │ storage：journal / mmap journal / hot_cache / snapshot / recovery / 回放 │
-                    │ control：配置与 ACL、指标(P50/P99/P999)、分级告警、审计       │
-                    └──────────────────────────────────────────────────────────┘
+                    │ control：配置与 ACL、指标(P50/P99/P999)、分级告警、审计                      │
+                    └─────────────────────────────────────────────────────────────────────────┘        
 ```
 
 数据流：
@@ -29,6 +29,34 @@
 3. **分发层**单生产者扇出到每个消费者独立的 SPSC 队列；路由按合约/事件类型/数据源做 O(1) 位图匹配；通道之间物理隔离。
 4. **存储层**异步写 journal、维护热缓存、生成/加载快照，支持确定性回放与断点恢复。
 5. **管控层**提供配置与 ACL 热更新、分段延迟与资源指标、六类告警及审计。
+
+### 术语说明
+
+| 名词 | 含义 |
+| --- | --- |
+| `journal` | 单文件、归一化事件追加日志（`AsyncJournal`）：32 字节文件头 + CRC 记录，后台线程批量写盘；`flush` 只把数据交给内核，`checkpoint` 才 `fsync`；支持尾部修复、快照、回放。 |
+| `mmap journal` | 文件-backed 的共享内存分段日志（`SegmentJournalWriter/Reader`）：`mmap(MAP_SHARED)` 映射固定大小段（默认 16 MiB，最小 2 MiB），64 字节帧头 + 每帧 CRC32，release/acquire 发布写偏移，后台预映射下一段；用于原始报文和归一化流的高吞吐落盘/跨进程读取。 |
+| `hot_cache` | 进程内固定容量热缓存（`HotCache`）：按合约保存最新 Quote/Trade/OrderBook，支持时间窗口、容量驱逐、序号/时间/合约区间读取和慢消费者 catch-up；不落盘。 |
+| `snapshot` | 某时刻的恢复点：`last_local_sequence` + 每合约最新 Quote；由 journal `write_snapshot` 原子替换生成，重启时加载以减少回放量。 |
+| `recovery` | 恢复流程：扫描/修复 journal 尾部、校验 CRC 与序号；`RecoveryPlanner` 决定从 snapshot 还是指定 sequence 开始，`RecoveryReader` 重放增量并校验规范化哈希。 |
+| `回放` | 按 `local_sequence` 或 snapshot 起点重放 journal 中的归一化事件，用于回测、对账、实时/回放一致性校验；不重新解码原始报文。 |
+
+**journal 与 mmap journal 的区别**
+
+- `journal` 面向“归一化事件 + 恢复/回放”：单文件、异步批量写、只在 checkpoint 做 fsync，内置 snapshot/recovery/replay。
+- `mmap journal` 面向“低延迟原始/归一化留存 + 跨进程读取”：分段文件、单写者热路径无锁无分配无系统调用、读者直接 mmap、每帧 CRC、后台预映射下一段；本身不负责 snapshot/recovery。
+- 二者互补：`mmap journal` 负责接入热路径的原始报文和归一化流留存，`journal` 负责归一化事件日志与断点恢复/回放。
+
+### 协议 golden 是什么
+
+`golden` 是协议回归测试里的“标准答案”机制：预先准备一段固定的报文字节，同时写明期望解码出的字段值；测试用解码器解析字节后逐字段比对，任何字段不一致就失败。它锁定协议字段的含义、长度、偏移、序号、价格/数量等解析结果，防止改代码时悄悄改变语义。
+
+本项目的例子：
+
+- `tests/public_protocol_tests.cpp` 构造 NYSE Arca XDP 的 100/101/102/103/220 报文，断言消息类型、长度、序号、价格、数量、偏移等字段。
+- `tests/itch_tests.cpp` 的 `check_golden()` 对 ITCH 5.0 各消息类型逐字段断言，如 `stock_locate`、`tracking_number`、时间戳和类型专属字段。
+
+配套的“反例”验证非法长度、非法字段或非法数量会被拒绝：golden 保证“正确输入解析正确”，反例保证“错误输入不会误解析”。如果协议规范确实升级，需要同步更新 golden 样本和期望值，并 review 这些变更。
 
 ### 关键设计
 
@@ -64,7 +92,7 @@
 | `adapter.cpp` | `AdapterRegistry`：登记 12 种协议描述符与工厂（custom/ctp/openctp/xtp/itch/fix/cme-mdp/nyse-arca/femas/esunny/websocket/http），是新增行情源的插件入口 |
 | `custom_protocol.cpp` | 私有 MDKF v1 线协议：36 字节头 + CRC32，心跳/成交/快照三类帧；编码、增量解码、重复与缺口识别；支持注册 wire bytes 回调用于原始字节落盘 |
 | `custom_tcp.cpp` | TCP 服务端/客户端传输，长度分帧、epoll 等待、`SO_TIMESTAMPNS` 内核收包时间戳、断线状态 |
-| `public_protocols.cpp` | 公开规范有界解码：CME MDP3（SBE 心跳子集）与 NYSE Arca XDP v1.16b（100/101/102/103/220），含 golden 与反例 |
+| `public_protocols.cpp` | 公开规范有界解码：CME MDP3（SBE 心跳子集）与 NYSE Arca XDP v1.16b（100/101/102/103/220），含固定样本 golden 与非法输入反例 |
 | `itch.cpp` | NASDAQ ITCH 5.0 全消息解码与文件扫描，保留 `record_offset`/`record_index` |
 | `fix.cpp` | 基于 QuickFIX 的 FIX 4.4 解码与字段映射，处理 PossDup、序号与未知消息 |
 | `instrument_registry.cpp` | 交易所+代码到数值 ID 的注册表，维护价格/数量精度；WonderTrader 时间转 epoch ns |
@@ -127,10 +155,11 @@
 | `apps/md_acceptance.cpp` | 端到端验收场景：内部/SHM 延迟、分段延迟、峰值吞吐、消费者扩展、30 分钟抖动、1 小时稳态、3 倍风暴、慢消费者、热更新、主备切换、异常流量、回放一致性、资源短测、全字段一致性，输出 JSON |
 | `apps/benchmark.cpp` | 微基准：`custom_decode`、`custom_tcp_one_consumer`、`custom_tcp_journal`、`dispatcher_three_fast_one_slow`、`journal_replay` |
 | `apps/itch_scan.cpp` | ITCH 文件全量顺序扫描 |
+| `apps/itch_journal.cpp` | 读取真实 ITCH 文件，按真实顺序写原始 wire 段与归一化 mmap journal，供 `md_inspect` 验证 |
 | `apps/itch_reference_scan.cpp` | 可选 CppTrader 参考对照扫描（`MD_BUILD_REFERENCE`） |
-| `apps/md_inspect.cpp` | 二进制读取工具：列出 mmap 分段、读取原始报文帧（wire/native-callback）与归一化 `MarketEvent`，输出 JSONL |
+| `apps/md_inspect.cpp` | 二进制读取工具：列出 mmap 分段、读取原始报文帧（ITCH/Custom wire、native-callback）与归一化 `MarketEvent`，默认输出人类可读文本，`--json` 输出 JSONL |
 | `apps/wt_live_check.cpp` + `apps/wt_live.cpp` | WonderTrader 在线适配器连通性/dry-run 检查；支持 mmap 原始段与归一化段配置 |
-| `tests/*.cpp` | C++ 功能测试（默认注册 16 个，Project3 打开后增加 `shm_publisher_tests`）：SPSC、ITCH、公开协议 golden、管线、热路径、五层功能、传输、存储、mmap journal、管控、FIX 会话、WT |
+| `tests/*.cpp` | C++ 功能测试（默认注册 16 个，Project3 打开后增加 `shm_publisher_tests`）：SPSC、ITCH、公开协议 golden 回归、管线、热路径、五层功能、传输、存储、mmap journal、管控、FIX 会话、WT |
 | `tests/architecture_layers.py` | 架构门禁：只允许五层目录、禁止反向跨层依赖、禁止热路径使用锁/哈希/条件变量、检查三方源码存在 |
 
 ## 3. 构建与测试
@@ -219,56 +248,157 @@ raw_mmap_dir=/dev/shm/md_raw
 raw_segment_mb=16
 ```
 
-### 3.2 二进制读取工具与实测结果
+### 3.2 二进制读取工具与真实 ITCH 实测结果
 
-示例数据为本地生成的分段目录 `/tmp/md_readme_demo`；下面命令与输出均为本地实际执行结果。
+真实数据来源：`12302019.NASDAQ_ITCH50`（NASDAQ ITCH 5.0，2019-12-30）。`itch_journal` 从第 244080 条消息开始读取 20 条，按 ITCH 文件中的真实消息顺序写入 `/dev/shm` 下的原始 wire 段和归一化段（tmpfs 共享内存）；`md_inspect` 直接读取这两类 mmap 文件。没有手工构造行情。
 
-`md_inspect` 读取 mmap 分段并输出 JSONL：
+先编译并落盘：
 
 ```bash
-# 列出原始段（含段序号、状态、帧数、写偏移）
-./build/release/md_inspect list --dir /tmp/md_readme_demo/raw --kind raw
+cmake --build build/release --target itch_journal md_inspect -j
+./build/release/itch_journal <itch-file> /dev/shm/md_readme_demo 244080 20
+```
 
-# 读取某标的原始报文帧；--hex 可输出完整 payload
-./build/release/md_inspect raw --dir /tmp/md_readme_demo/raw --instrument 42 --limit 1
+实际输出：
+
+```json
+{"ok":true,"messages":20,"events":20,"errors":0,"raw_dir":"/dev/shm/md_readme_demo/raw","norm_dir":"/dev/shm/md_readme_demo/norm"}
+```
+
+读取命令：
+
+```bash
+# 列出原始段（含段序号、状态、帧数、字节数）
+./build/release/md_inspect list --dir /dev/shm/md_readme_demo/raw --kind raw
+
+# 读取原始报文：先输出 payload 的 hex/ASCII，再解码 ITCH；--hex 输出完整 payload
+./build/release/md_inspect raw --dir /dev/shm/md_readme_demo/raw --instrument 1 --limit 5
 
 # 列出归一化段
-./build/release/md_inspect list --dir /tmp/md_readme_demo/norm --kind norm
+./build/release/md_inspect list --dir /dev/shm/md_readme_demo/norm --kind norm
 
 # 读取归一化行情
-./build/release/md_inspect norm --dir /tmp/md_readme_demo/norm --limit 3
+./build/release/md_inspect norm --dir /dev/shm/md_readme_demo/norm --limit 6
+
+# 机器可读输出
+./build/release/md_inspect norm --dir /dev/shm/md_readme_demo/norm --limit 6 --json
 ```
+
+字段速查：
+
+| 字段 | 含义 |
+| --- | --- |
+| `stream_seq` | 段内帧序号，按写入顺序递增 |
+| `capture` | `wire` 原始线路字节；`native-callback` 厂商回调事件；`normalized` 归一化流 |
+| `protocol` | `custom` / `ctp` / `openctp` / `xtp` / `itch` / `fix` 等 |
+| `source` / `instrument` | 数据源 ID / 合约 ID |
+| `source_seq` | 上游行情源序号 |
+| `local_seq` | 本系统归一化后的全局递增序号 |
+| `exchange_ns` / `receive_ns` | 交易所时间戳 / 本机收包时间戳；`-` 表示不可用 |
+| `bytes` | 当前帧 payload 字节数；raw wire 帧为原始字节长度，normalized 帧为 `MarketEvent` 大小 |
+| `session` / `continuity` | 会话状态 / 连续性约束（`strict`、`heartbeat` 等） |
+| `flags` / `channel` | 事件标志位 / 通道 ID |
+| `depth` | 盘口档数 |
+| `ASK n p x q` / `BID n p x q` | 第 n 档卖价/买价 `p` 与数量 `q` |
+| `prices` / `stats` / `trade` / `order` | 解码后的价格、统计、成交、订单字段 |
 
 实际执行结果：
 
 ```text
-$ ./build/release/md_inspect list --dir /tmp/md_readme_demo/raw --kind raw
-{"file":"raw_0007_00000000_00000001.journal","stream":"raw","source":7,"instrument":0,"segment":1,"status":"sealed","frames":0,"write_offset":192,"bytes":2097152}
-{"file":"raw_0007_0000002a_00000001.journal","stream":"raw","source":7,"instrument":42,"segment":1,"status":"sealed","frames":1,"write_offset":472,"bytes":2097152}
-{"file":"raw_0007_0000002a_00000002.journal","stream":"raw","source":7,"instrument":42,"segment":2,"status":"preopen","frames":0,"write_offset":192,"bytes":2097152}
+$ ./build/release/md_inspect list --dir /dev/shm/md_readme_demo/raw --kind raw
+FILE                                          STREAM SOURCE  INSTRUMENT  SEGMENT  STATUS   FRAMES   BYTES
+raw_0001_00000000_00000001.journal            raw    1       0           1        sealed   0        16777216
+raw_0001_00000001_00000001.journal            raw    1       1           1        sealed   20       16777216
+raw_0001_00000001_00000002.journal            raw    1       1           2        preopen  0        16777216
 ```
 
-```text
-$ ./build/release/md_inspect raw --dir /tmp/md_readme_demo/raw --instrument 42 --limit 1
-{"stream_seq":1,"source":7,"instrument":42,"capture":"wire","protocol":"custom","source_seq":1,"exchange_ns":-1,"receive_ns":0,"bytes":216,"hex":"4d444b46010300d8000000010000000000000001ffffffffffffffffffffffff..."}
-```
+解读：
+
+- 20 条真实 ITCH 消息写入 `raw_0001_00000001_00000001.journal`，`FRAMES=20`；`segment=2` 是后台提前 mmap 的下一段，`preopen` 表示已映射但尚未写入。
+- 原始流按 `source=1`、`instrument=1` 组织，是因为这批 ITCH 消息覆盖大量股票；真实股票代码和 `stock_locate` 保留在 payload 与归一化事件里，不靠段头区分。
+- `instrument=0` 是未注册合约的 fallback 段；本次没有数据落到它，所以 `FRAMES=0`。
+- `BYTES=16777216` 是默认 16 MiB 段容量，不是当前实际写入量。
 
 ```text
-$ ./build/release/md_inspect list --dir /tmp/md_readme_demo/norm --kind norm
-{"file":"norm_00000001.journal","stream":"norm","source":0,"instrument":0,"segment":1,"status":"sealed","frames":3,"write_offset":3408,"bytes":2097152}
-{"file":"norm_00000002.journal","stream":"norm","source":0,"instrument":0,"segment":2,"status":"preopen","frames":0,"write_offset":192,"bytes":2097152}
+$ ./build/release/md_inspect raw --dir /dev/shm/md_readme_demo/raw --instrument 1 --limit 5
+[1] raw stream_seq=1 capture=wire protocol=itch source=1 instrument=1 source_seq=244080 exchange_ns=14400887133605 receive_ns=0 bytes=38
+    payload: hex=002441151500000d18f7c315a5000000000000bc3753000003e84e414b442020202000005014 ascii=".$A.................7S....NAKD    ..P."
+    ITCH A len=36 stock="NAKD" locate=5397 tracking=0 timestamp_ns=14400887133605 known=yes
+      price=20500 shares=1000 order_ref=48183 side=S
+    Order source=1 instrument=5397 protocol=itch seq=-1 session=streaming continuity=strict
+      time: exchange_ns=14400887133605 receive_ns=0 send_mono_ns=- preprocess_ns=- dispatch_ns=- consume_ns=-
+      prices: last=0.0000
+      order: action=add update=new side=sell price=2.0500 qty=1000 ref=48183 new_ref=0 bid_ref=0 ask_ref=0
+      refs: tracking=0 locate=5397 state_code=0 entry_type=0
+...
+[5] raw stream_seq=5 capture=wire protocol=itch source=1 instrument=1 source_seq=244084 exchange_ns=14400900567218 receive_ns=0 bytes=46
+    payload: hex=002c500acc00020d18f89010b20000000000000000420000000a4643454c20202020000033900000000000004584 ascii=".,P..................B....FCEL    ..3.......E."
+    ITCH P len=44 stock="FCEL" locate=2764 tracking=2 timestamp_ns=14400900567218 known=yes
+      price=13200 shares=10 match=17796 side=B
+    Trade source=1 instrument=2764 protocol=itch seq=-1 session=streaming continuity=strict
+      time: exchange_ns=14400900567218 receive_ns=0 send_mono_ns=- preprocess_ns=- dispatch_ns=- consume_ns=-
+      prices: last=1.3200
+      trade: price=1.3200 qty=10 side=buy
+      refs: tracking=2 locate=2764 state_code=0 entry_type=0
 ```
 
+解读（为便于阅读，省略 `[2]` 到 `[4]`）：
+
+- `payload` 是工具实际从 mmap 段读到的 ITCH 原始帧，`bytes=38`/`46` 包含 2 字节长度前缀；`ascii` 列是同一段字节的可打印视图，能看到 `NAKD`、`FCEL`。
+- `ITCH A` 是新增订单：`stock="NAKD"`、`price=20500`（按 10000 缩放为 2.0500）、`shares=1000`、`side=S`、`order_ref=48183`。
+- `ITCH P` 是成交：`stock="FCEL"`、`price=13200`（1.3200）、`shares=10`、`match=17796`、`side=B`、`tracking=2`。
+- `source_seq=244080/244084` 是 ITCH 文件中的真实记录序号；`exchange_ns` 是 ITCH 原始时间戳；`receive_ns=0` 是因为文件回放没有本机收包时间。
+- 下面的 `Order` / `Trade` 是工具对同一份 payload 解码出的统一事件视图，和归一化流中的事件一一对应。
+
 ```text
-$ ./build/release/md_inspect norm --dir /tmp/md_readme_demo/norm --limit 3
-{"stream_seq":1,"local_seq":1,"source":1,"instrument":1001,"kind":"Quote","protocol":"custom","seq":1,"exchange_ns":1000000000,"receive_ns":1000000010,"last":0,"trade_price":0,"trade_qty":0,"depth":2,"bid1":1000,"bid1_qty":10,"ask1":1001,"ask1_qty":5}
-{"stream_seq":2,"local_seq":2,"source":1,"instrument":1001,"kind":"OrderBookDelta","protocol":"custom","seq":2,"exchange_ns":1100000000,"receive_ns":1100000010,"last":0,"trade_price":0,"trade_qty":0,"depth":0,"bid1":0,"bid1_qty":0,"ask1":0,"ask1_qty":0}
-{"stream_seq":3,"local_seq":3,"source":1,"instrument":1001,"kind":"Trade","protocol":"custom","seq":3,"exchange_ns":1200000000,"receive_ns":1200000010,"last":0,"trade_price":1001,"trade_qty":3,"depth":0,"bid1":0,"bid1_qty":0,"ask1":0,"ask1_qty":0}
+$ ./build/release/md_inspect list --dir /dev/shm/md_readme_demo/norm --kind norm
+FILE                                          STREAM SOURCE  INSTRUMENT  SEGMENT  STATUS   FRAMES   BYTES
+norm_00000001.journal                         norm   -       -           1        sealed   20       16777216
+norm_00000002.journal                         norm   -       -           2        preopen  0        16777216
 ```
+
+解读：
+
+- 归一化流是单一全局有序流，段头没有单一 `source/instrument`，所以显示 `-`。
+- `FRAMES=20` 表示这一段包含 20 条 `MarketEvent`；`BYTES=16777216` 是 16 MiB 段容量，不是实际写入量。
+- `segment=2` 同样是后台预映射的下一段。
+
+```text
+$ ./build/release/md_inspect norm --dir /dev/shm/md_readme_demo/norm --limit 6
+[4] norm stream_seq=4 bytes=1008
+    Order source=1 instrument=2764 protocol=itch local_seq=244083 seq=-1 session=streaming continuity=strict
+      time: exchange_ns=14400900408803 receive_ns=0 send_mono_ns=- preprocess_ns=- dispatch_ns=- consume_ns=-
+      prices: last=0.0000
+      order: action=add update=new side=buy price=1.2700 qty=7500 ref=40462 new_ref=0 bid_ref=0 ask_ref=0
+      refs: tracking=0 locate=2764 state_code=0 entry_type=0
+[5] norm stream_seq=5 bytes=1008
+    Trade source=1 instrument=2764 protocol=itch local_seq=244084 seq=-1 session=streaming continuity=strict
+      time: exchange_ns=14400900567218 receive_ns=0 send_mono_ns=- preprocess_ns=- dispatch_ns=- consume_ns=-
+      prices: last=1.3200
+      trade: price=1.3200 qty=10 side=buy
+      refs: tracking=2 locate=2764 state_code=0 entry_type=0
+[6] norm stream_seq=6 bytes=1008
+    Trade source=1 instrument=2764 protocol=itch local_seq=244085 seq=-1 session=streaming continuity=strict
+      time: exchange_ns=14400900567218 receive_ns=0 send_mono_ns=- preprocess_ns=- dispatch_ns=- consume_ns=-
+      prices: last=1.3400
+      trade: price=1.3400 qty=10 side=buy
+      refs: tracking=4 locate=2764 state_code=0 entry_type=0
+```
+
+解读：
+
+- `bytes=1008` 是一条二进制 `MarketEvent` 结构的大小；工具直接按结构体读取，下面是从该二进制结果解码出的字段，不是从 JSON 反推。
+- `local_seq=244083/244084/244085` 来自 ITCH 文件的真实记录序号；`seq=-1` 是因为 ITCH 文件源本身没有上游序号。
+- `source=1` 由 `itch_journal` 标记为 NASDAQ；`instrument=2764` 是 `FCEL` 的 `stock_locate`，真实股票代码保留在原始 payload 中。
+- 第 4 条是新增订单：`action=add`、`side=buy`、`price=1.2700`、`qty=7500`、`ref=40462`；第 5、6 条是真实成交：`price=1.3200/1.3400`、`qty=10`。
+- 价格按 `price_scale=10000` 还原：原始整数 `12700` → `1.2700`、`13200` → `1.3200`；Order/Trade 事件不携带盘口，所以没有 `depth` 段。
+- 这一段同时包含 Order 和 Trade；没有 Quote，是因为该 ITCH 样本范围内没有 NOII 消息。
+
+默认文本会按 `price_scale` / `quantity_scale` / `amount_scale` 把整数还原为可读小数，并展开盘口档位；`--json` 保留原有 JSONL 字段（整数不缩放），便于脚本消费。`raw` 自动解码覆盖 ITCH wire 帧、Custom wire 帧与 WT/CTP/OpenCTP/XTP 的 native-callback `MarketEvent`；没有内置解码上下文的 wire 帧输出 hex + ASCII 摘要。真实 ITCH 文件不在公开仓库中，`<itch-file>` 替换为本地样本路径。
 
 ## 4. 核心指标现状
 
-以下按行业通行的延迟、吞吐、可靠性、资源四个维度整理。所有数值来自 `test_report.md`（2026-12-03）；本轮验收原始 JSON 已归档到 `../project1_other/build/release/evidence/`。
+以下按行业通行的延迟、吞吐、可靠性、资源四个维度整理。当前数值来自 **2026-12-09 系统级调优复测**：默认展示 SMT on（推荐配置），SMT off 作为吞吐对照，两套完整 JSON 分别见 `evidence/tuned_smt_on_quick/all.json` 与 `evidence/tuned_smt_off_quick/all.json`。2026-12-03 未调优基线归档在 `../project1_other/build/release/evidence/`，只在 4.6 节用于对照。
 
 ### 4.0 测试环境与性能相关设置
 
@@ -277,7 +407,7 @@ $ ./build/release/md_inspect norm --dir /tmp/md_readme_demo/norm --limit 3
 | 项目 | 实测值 |
 | --- | --- |
 | 机器 | HP ZBook Studio 15 G8 移动工作站（笔记本，非机架服务器） |
-| CPU | 11th Gen Intel Core i7-11800H @ 2.30GHz，8 核 16 线程（SMT 开启），单路 1 NUMA 节点 |
+| CPU | 11th Gen Intel Core i7-11800H @ 2.30GHz，8 核 16 线程（SMT 两种配置均测），单路 1 NUMA 节点 |
 | 缓存 | L1d 384 KiB、L1i 256 KiB、L2 10 MiB、L3 24 MiB |
 | 内存 | 31 GiB，swap 8 GiB（测试时已用 12 GiB） |
 | 内核 | Linux 7.0.0-44-generic，x86_64，`PREEMPT_DYNAMIC` |
@@ -285,34 +415,38 @@ $ ./build/release/md_inspect norm --dir /tmp/md_readme_demo/norm --limit 3
 | 构建 | Release，`-O3 -DNDEBUG`；警告开启 `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion` |
 | 网络 | 仅本机 loopback（TCP/UDP），无生产网卡与物理链路 |
 
-**影响性能的环境开关（均为正式验收时的实际状态）**
+**本轮实际生效的系统级调优（2026-12-09）**
 
-| 设置 | 状态 | 说明 |
+| 设置 | 状态 | 实际配置 |
 | --- | --- | --- |
-| CPU 绑核 | **未开启** | 正式基准命令未传 `--cpu/--consumer-cpu`；程序支持按核绑定，但本轮结果不是绑核数据 |
-| CPU 隔离（`isolcpus`） | **未开启** | `/proc/cmdline` 无 `isolcpus`，OS 调度可迁移到任意核 |
-| 锁频 / 调频策略 | **未锁定** | `scaling_governor=powersave`；`no_turbo=0`（睿频开启）；`environment.log` 记录 `CPU(s) scaling MHz: 40%`，频率随负载变化，未固定基频 |
-| SMT | **开启** | `/sys/devices/system/cpu/smt/control=on`，8 核 16 线程 |
-| C-state | **未禁用** | 未关闭深睡眠状态，空闲核可能进入低功耗状态，增加唤醒抖动 |
-| 大页内存 | **未启用** | `vm.nr_hugepages=0`；THP 为 `madvise`。代码提供 `HugePageMapping`，但本轮未使用 |
-| 内存锁定（`mlockall`） | **未使用** | `runtime_tuning` 提供接口，正式基准未调用，存在换页风险 |
-| `perf` 权限 | **不可用** | `kernel.perf_event_paranoid=4`，探测返回 `No supported events found`，无法采集缓存/TLB |
-| 背景负载 | **未控制** | 未关闭桌面、浏览器等进程，未设置实时调度优先级 |
+| CPU 隔离（`isolcpus`） | **已开启** | GRUB 参数 `isolcpus=2-7,10-15 nohz_full=2-7,10-15 rcu_nocbs=2-7,10-15 irqaffinity=0-1`；重启后 `/proc/cmdline` 已确认 |
+| CPU 绑核 | **已开启** | 基准传 `--cpu 2 --consumer-cpu 3`，生产/消费线程落在隔离核；隔离生效后绑核与不绑核 p50 基本持平（SMT off 164.5 vs 164.2ns，SMT on 196.0 vs 199.5ns） |
+| 调频策略 | **performance** | `scaling_governor=performance`、`energy_performance_preference=performance`、`no_turbo=0`（睿频开启） |
+| SMT | **A/B 均实测** | SMT on（推荐）与 SMT off 各跑一轮完整快速验收，结果见 4.6 |
+| C-state | **深睡眠已禁用** | 48/48 个 `latency>0` 的 C-state 已 disable，POLL 保留 |
+| 大页内存 | **已启用** | `vm.nr_hugepages=1024`（2 MiB 页，共 2 GiB） |
+| 内存锁定（`mlockall`） | **已启用** | `limits.d` 放开 memlock，基准带 `--mlock` 调用 `mlockall(MCL_CURRENT|MCL_FUTURE)`，无失败告警 |
+| `perf` 权限 | **已放开** | `kernel.perf_event_paranoid=1`、`kernel.perf_event_mlock_kb=2048`；`perf stat` 可采集 cycles/instructions/L1d/LLC |
+| 背景负载 | **限制在 housekeeping 核** | 桌面、IDE 等未绑定任务由 `isolcpus` 限制在 CPU 0-1 及 SMT 兄弟 8-9，不进入基准核；进程未关闭 |
 
-`scripts/bench_env.sh` 提供了 `turbo-on` / `turbo-off` / `restore` 三种模式，可设置 performance governor、EPP、睿频、SMT 和 C-state；**本轮正式验收未执行该脚本**。因此当前结果应视为“普通开发机、非隔离、非锁频”的保守口径，长尾延迟、上下文切换、稳态丢包等指标会明显差于生产低延迟服务器；复现或对外对比时应先执行 `sudo ./scripts/bench_env.sh turbo-on` 并配合 `md_acceptance --cpu/--consumer-cpu` 绑核，再与本文数值区分。
+**测量口径与热状态提醒**
+
+- `jitter_30m` / `steady_1h` 是场景字段名；本轮按快速验收只跑 **60s / 60s**（JSON 中 `duration_seconds=60`），不能当作正式 30 分钟 / 1 小时结论。
+- 测试机为笔记本，测试时 `coretemp` 报 Core 0/1 约 94–100°C、Package 约 97–99°C，实际频率约 3.2–3.6GHz（上限 4.6GHz）。用 2026-12-03 的旧二进制在当前环境重跑 `internal`，p50 也从 131ns 升到约 192ns，说明当前绝对延迟受机器热状态与后台 IDE 负载影响，不能与 12-03 冷却状态数值直接横比。
+- 结果为单机、单 NUMA、loopback 口径，不代表生产低延迟服务器的绝对水平。
 
 状态说明：`✅ 达标` 表示本地实测满足工业参考；暂不支持表示未支持、未验证或实测未达标（括号内注明原因）。
 
 ### 4.1 延迟类
 
-| 指标 | 参考标准 | 当前结果 | 状态 |
+| 指标 | 参考标准 | 当前结果（SMT on，2026-12-09） | 状态 |
 | --- | --- | --- | --- |
-| 端到端延迟（Wire-to-Process） | FPGA <1μs；用户态 CPU 2~10μs | 仅有进程内口径：p50 768ns / p99 8,191ns / p999 16,383ns / max 347,082ns（大值为直方图桶上界）；分段场景起点仍是进程时间戳 | 暂不支持（无网卡硬件时间戳与跨机 PTP） |
+| 端到端延迟（Wire-to-Process） | FPGA <1μs；用户态 CPU 2~10μs | 仅有进程内口径：p50 1,126ns / p99 3,939ns / p999 16,383ns / max 39,136ns（p99/p999 为直方图桶上界）；分段场景起点仍是进程时间戳 | 暂不支持（无网卡硬件时间戳与跨机 PTP） |
 | 内核软件收包时间戳 | 用于把 receive 起点前移到协议栈 | TCP 与 UDP 组播均已启用 `SO_TIMESTAMPNS`；`receive()` 返回 `kernel_time_ns`，组播订阅端提供 `last_receive_time_ns()`，测试校验时间戳落在发送前后 1ms 窗口内 | ✅ 已支持（软件口径） |
-| 分段延迟 | 用于定位瓶颈 | 接入 15/21/24ns，分发 209/457/1,945ns，投递 535/8,191/16,383ns（P50/P99/P999），100 万样本零丢失零乱序 | ✅ 达标（本地口径） |
-| 内部分发延迟分位值 | p50<200ns，p99<500ns，p999<1μs，max<5μs | 五轮 p50 131~132ns、p99 149~151ns、p999 168~429ns 达标，但 max 11.1~20.4μs | 暂不支持（max 超 5μs） |
-| SHM 跨进程分发延迟 | p999 < 500ns | p50 315~350ns、p99 402~471ns，p999 787~1,595ns，max 8.3~55μs | 暂不支持（p999 未达标） |
-| 延迟抖动（30 分钟） | 标准差 <1μs | 标准差 5,934ns，最大 2.66ms，丢失 2,980 条 | 暂不支持（抖动与丢失均未达标） |
+| 分段延迟 | 用于定位瓶颈 | 接入 20/23/81ns，分发 368/705/1,554ns，投递 712/3,447/16,383ns（P50/P99/P999），100 万样本零丢失零乱序 | ✅ 达标（本地口径） |
+| 内部分发延迟分位值 | p50<200ns，p99<500ns，p999<1μs，max<5μs | 五轮 p50 190 ~ 202ns、p99 416 ~ 974ns、p999 2,280 ~ 5,121ns，max 35.7 ~ 43.2μs | 暂不支持（p99/p999/max 未达标） |
+| SHM 跨进程分发延迟 | p999 < 500ns | p50 458 ~ 472ns、p99 533 ~ 603ns，p999 4,219 ~ 4,583ns，max 35 ~ 121μs | 暂不支持（p999 未达标） |
+| 延迟抖动（60s 快速版） | 标准差 <1μs | 标准差 773ns，最大 162.9μs，30,000,000 条 0 丢失 | ✅ 达标（60s；非正式 30 分钟） |
 
 ### 4.1.1 端到端延迟（Wire-to-Process）
 
@@ -341,15 +475,15 @@ in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端
 
 | 口径 | 场景 | 每轮样本 | P50 | P99 | P999 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `kernel_to_process` | `custom_tcp_kernel_latency`：TCP 回环，发送侧每批间隔 100µs（约 8.1 万 msg/s），2 万条/轮 | 20,000 | 44.3µs | 109.1µs | 180.5µs |
-| `in_process_e2e` | `latency_breakdown`：进程内无网络 | 1,000,000 | 768ns | 8,191ns | 16,383ns |
+| `kernel_to_process` | `custom_tcp_kernel_latency`：TCP 回环，发送侧每批间隔 100µs（约 6.6 万 msg/s），2 万条/轮 | 20,000 | 59.3µs | 512.5µs | 1,199.2µs |
+| `in_process_e2e` | `latency_breakdown`：进程内无网络 | 1,000,000 | 1,126ns | 3,939ns | 16,383ns |
 | `wire_to_process` | 需要网卡硬件时间戳与 PTP | — | — | — | 未接入 |
 
-`kernel_to_process` 包含 TCP 回环的内核收包、线程唤醒、解码、分发和下游消费；测试机未绑核、未隔离 CPU、未开 hugepage，因此明显高于进程内口径，属于软件收包链路的真实成本。
+`kernel_to_process` 包含 TCP 回环的内核收包、线程唤醒、解码、分发和下游消费，是软件收包链路的真实成本。本轮已做 CPU 隔离、performance 调频、hugepage 与 `mlock`，但笔记本热状态（Package 约 97–99°C）使该口径高于 2026-12-03 的冷却状态记录（44.3/109.1/180.5µs），因此只作为当前机器状态的实测值，不作为“调优后变快”的结论。
 
 口径说明：
 
-- 当前报告中的 p50 768ns 是 `in_process_e2e`，不是 `wire_to_process`；
+- 当前表格中的 1,126ns 是 `in_process_e2e`，不是 `wire_to_process`；
 - TCP 与 UDP 组播的 `receive_time_ns` 可由 `SO_TIMESTAMPNS` 内核软件收包时间填充，起点比用户态 `recv` 更早，但仍在协议栈，不在网卡端口；
 - 跨机测量必须先做 PTP 对时，否则两端时间戳不能直接相减。
 
@@ -375,35 +509,69 @@ in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端
 
 ### 4.2 吞吐类
 
-| 指标 | 参考标准 | 当前结果 | 状态 |
+| 指标 | 参考标准 | 当前结果（2026-12-09） | 状态 |
 | --- | --- | --- | --- |
-| 每秒报文处理数（MPS） | 峰值百万级 | 五轮 3.48M~4.31M msg/s；第 2 轮丢失 293 条导致整体失败；3 倍风暴 90M 条 0 丢失（1.5M/s） | 暂不支持（逐轮完整性未达标） |
+| 每秒报文处理数（MPS） | 峰值百万级 | SMT on：五轮 1.99M~2.04M msg/s，五轮均 0 丢失；SMT off：2.41M~2.69M msg/s，同样 0 丢失 | ✅ 达标（逐轮完整性，本地口径） |
 | 带宽吞吐量 | 25G/100G，利用率 <70% | 无生产网卡与物理链路，未测量 | 暂不支持（无硬件环境） |
 | 订阅容量 | 支持多下游、多品种 | 分发层 64 位订阅者位图、控制面 256 策略、路由按 `max_instrument_id` 直接寻址；未做大规模订阅压测 | 暂不支持（功能支持，规模未验证） |
 
 ### 4.3 可靠性与准确性
 
-| 指标 | 参考标准 | 当前结果 | 状态 |
+| 指标 | 参考标准 | 当前结果（2026-12-09） | 状态 |
 | --- | --- | --- | --- |
-| 系统丢包率 | 核心 0，峰值 <1e-6 | 1 小时稳态发布 18 亿、丢失 204,181（≈1.1e-4）；30 分钟抖动丢失 2,980；3 倍风暴 0 丢失 | 暂不支持（长稳丢包未达标；24 小时未跑） |
+| 系统丢包率 | 核心 0，峰值 <1e-6 | 60s 稳态发布/消费 30,000,000 条、丢失 0；60s 抖动 30,000,000 条、丢失 0；10s 3 倍风暴 15,000,000 条、丢失 0 | ✅ 达标（60s 快速版；24 小时未跑） |
 | 数据准确率 | 100% | 3 消费者 3,000,000 次投递，字段/哈希/顺序错误均为 0；实时与回放哈希一致 | ✅ 达标（本地口径） |
 | 系统可用性（SLA） | 99.99%~99.999% | 无多活部署与长周期运行数据 | 暂不支持（未验证） |
-| 故障恢复时间（RTO） | <10ms 无感知切换 | 主备切换 20.28ms、lost=0、拒绝重复与旧主源各 1 条 | 暂不支持（满足 `require.md` 的 <100ms，但未达 <10ms） |
-| 数据完整性 | ≥99.999% | 风暴场景 90M 条 0 丢失；稳态/抖动场景存在丢失 | 暂不支持（整体未达标） |
+| 故障恢复时间（RTO） | <10ms 无感知切换 | 主备切换 21.09ms、lost=0、拒绝重复与旧主源各 1 条 | 暂不支持（满足 `require.md` 的 <100ms，但未达 <10ms） |
+| 数据完整性 | ≥99.999% | 峰值吞吐五轮、60s 稳态、60s 抖动、3 倍风暴均 0 丢失 | ✅ 达标（60s 快速版） |
 | 消息有序性 | 乱序率 0 | 字段、回放、主备、风暴场景 `order_errors=0` | ✅ 达标（本地口径） |
 
 ### 4.4 资源效率
 
-| 指标 | 参考标准 | 当前结果 | 状态 |
+| 指标 | 参考标准 | 当前结果（2026-12-09） | 状态 |
 | --- | --- | --- | --- |
-| CPU 使用率 | 单核 <70%，上下文切换 <10 次/秒 | 忙轮询线程 CPU 99.93%（设计即 100%），上下文切换 10.87 次/秒 | 暂不支持（切换次数超阈值；CPU 口径与“70%”不适用） |
-| 内存占用 | 稳定无泄漏，72 小时 <1MB 增长 | 30 秒短测 RSS +131,072 字节；72 小时未运行 | 暂不支持（时长不足） |
+| CPU 使用率 | 单核 <70%，上下文切换 <10 次/秒 | 忙轮询线程 CPU 99.96%（设计即 100%），上下文切换 4.37 次/秒 | ✅ 达标（上下文切换；CPU 口径与“70%”不适用） |
+| 内存占用 | 稳定无泄漏，72 小时 <1MB 增长 | 30 秒短测 RSS 增量 0 字节；72 小时未运行 | 暂不支持（时长不足） |
 | 带宽利用率 | 峰值 <70% | 无物理链路，未测量 | 暂不支持（无硬件环境） |
-| CPU 缓存/TLB 命中率 | L1d ≥99%，L2 ≥95% | `perf_event_paranoid=4`，perf 事件不可用 | 暂不支持（权限与事件受限） |
+| CPU 缓存/TLB 命中率 | L1d ≥99%，L2 ≥95% | perf 已可用；`internal` 200 万条统计 L1d 命中率 93.9%、IPC 0.94、分支误预测 1.2% | 暂不支持（L1d 未达 99%） |
 
 ### 4.5 功能验收补充
 
-已在本地自动化中通过的功能：协议 golden/反例、ITCH 全扫、FIX 会话、主备切换、异常流量过滤与告警、订阅/ACL 正确性、配置热更新功能、实时/回放一致性、字段一致性、慢消费者不影响其他消费者数据完整性（延迟隔离未达标）。
+已在本地自动化中通过的功能：协议 golden/反例、ITCH 全扫、FIX 会话、主备切换、异常流量过滤与告警、订阅/ACL 正确性、配置热更新功能、实时/回放一致性、字段一致性、慢消费者不影响其他消费者数据完整性。当前配置下慢消费者延迟隔离在 SMT off 通过、SMT on 未通过；热更新功能通过，但更新附近 p99 增幅超阈。
+
+### 4.6 SMT off / SMT on 调优 A/B
+
+两套配置使用同一命令、同一构建，仅切换 SMT；完整原始 JSON 为 `evidence/tuned_smt_off_quick/all.json` 与 `evidence/tuned_smt_on_quick/all.json`。
+
+| 指标 | 2026-12-03 未调优基线 | SMT off（2026-12-09） | SMT on（2026-12-09，推荐） |
+| --- | --- | --- | --- |
+| 内部延迟 p50 / p99 | 131 / 150ns | 162–166 / 859–961ns | 190–202 / 416–974ns |
+| SHM p50 / p99 / p999 | 315–350 / 402–471 / 787–1,595ns | 426–435 / 515–543 / 4,124–4,455ns | 458–472 / 533–603 / 4,219–4,583ns |
+| 峰值吞吐（5 轮） | 3.48M–4.31M/s，第 2 轮丢 293 | 2.41M–2.69M/s，0 丢失 | 1.99M–2.04M/s，0 丢失 |
+| 抖动 stddev / max | 5,934ns / 2.66ms，丢 2,980（1800s） | 10,298ns / 13.04ms，0 丢失（60s） | 773ns / 162.9µs，0 丢失（60s） |
+| 稳态 p50 / p99 / 丢失 | 451 / 1,201ns，丢 204,181（3600s） | 562 / 8,191ns，0 丢失（60s） | 641 / 2,402ns，0 丢失（60s） |
+| 3 倍风暴 p99（基线 → 风暴） | 1,131 → 1,115ns ✅ | 1,836 → 2,969ns ❌ | 2,322 → 8,191ns ❌ |
+| 主备切换 | 20.28ms | 21.06ms | 21.09ms |
+| 上下文切换 | 10.87 次/秒 ❌ | 2.17 次/秒 ✅ | 4.37 次/秒 ✅ |
+| 慢消费者正常 p99 增幅 | +62.7% ❌ | −41.9% ✅ | +47.3% ❌ |
+| 热更新 near / post p99 | +67% ❌ | +26% / −7% ❌ | +200% / +69% ❌ |
+
+结论：
+
+- **SMT off** 的峰值吞吐更高（2.41M–2.69M vs 1.99M–2.04M msg/s），单线程 `internal` p50 更低，适合吞吐优先或消费者数量不超过物理核的场景。
+- **SMT on** 的抖动和稳态长尾明显更好（stddev 773ns、p99 2.4µs），60s 抖动验收通过，因此作为默认推荐配置。
+- 两套配置的 3 倍风暴与热更新附近 p99 都未达标；`consumer_scaling` 在 2/10/20 消费者下均失败，与空闲隔离核数量不足和消费者绑核方式有关。
+- 2026-12-03 基线是未隔离、未锁频、冷却状态下的数值，本轮绝对延迟受笔记本热状态影响，两者只能做方向性对照，不能当作同一条件下的严格 A/B。
+
+复现命令（SMT on）：
+
+```bash
+sudo ./scripts/bench_env.sh turbo-on                                  # performance + EPP + 关 C-state（脚本会关 SMT）
+sudo bash -c 'echo on > /sys/devices/system/cpu/smt/control'          # 切回 SMT on
+./build/inspect/md_acceptance --scenario all --messages 1000000 --rounds 5 \
+  --jitter-seconds 60 --steady-seconds 60 --storm-seconds 10 \
+  --cpu 2 --consumer-cpu 3 --mlock --output evidence/tuned_smt_on_quick/all.json
+```
 
 ## 5. 边界与未实现
 
@@ -413,7 +581,7 @@ in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端
 - **内核旁路**：DPDK、Solarflare Onload、RDMA 路径未接入，当前为内核 UDP/TCP + POSIX 共享内存。
 - **真实外部服务**：CTP/OpenCTP/XTP、飞马、易盛、第三方 WebSocket/HTTP 行情缺少凭据与服务，仅做 SDK dry-run；ClickHouse/DolphinDB、Kafka/RabbitMQ/WebSocket 仅有契约与 mock。
 - **长稳验收**：24 小时稳态、72 小时满负荷、72 小时内存泄漏未执行。
-- **未达标性能项**：内部分发 max、SHM p999、30 分钟抖动、稳态零丢包、消费者扩展、慢消费者延迟隔离、热更新附近 p99。
+- **未达标性能项**：内部分发 p99/p999/max、SHM p999、3 倍风暴 p99、消费者扩展、慢消费者延迟隔离（SMT on）、热更新附近 p99；30 分钟抖动与 1 小时稳态本轮只跑 60s 快速版，不能替代正式长稳。
 - **能力边界**：只做行情管道与基础加工，不实现策略、因子、交易决策、订单路由与风控规则。
 - **mmap 原始字节边界**：CTP/OpenCTP/XTP SDK 只暴露归一化回调，原始段记录的是 `NativeCallback` 的 `MarketEvent`；只有 Custom TCP 等能拿到完整帧字节的路径才记录 `WireBytes`。
 - **mmap 分段约束**：每个原始流单写者；归一化流为单一全局有序流；当前预加载一份下一段，不含压缩、加密、多副本或大页预分配。

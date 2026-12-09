@@ -1,8 +1,10 @@
 # 项目一：五层低延迟行情接入与分发系统真实验收报告
 
-日期：2026-12-03（Asia/Shanghai）
+日期：2026-12-03（Asia/Shanghai）；2026-12-09 增补系统级调优复测（第 11 节）
 
 > 目录说明：本轮验收的 `build/` 产物（包含 `build/release/evidence/` 与各 sanitizer 日志）已归档到 `../project1_other/build/`；下文出现的 `build/...` 路径均相对该归档目录。
+>
+> 2026-12-09 增补：第 1–10 节保留 2026-12-03 未调优基线；系统级调优后的 SMT off / SMT on 快速复测见第 11 节，原始 JSON 在 `evidence/tuned_smt_off_quick/all.json` 与 `evidence/tuned_smt_on_quick/all.json`。
 
 ## 1. 结论
 
@@ -257,3 +259,104 @@ ASan 初次沙箱运行因预加载顺序导致 16 个原生测试无法启动�
 - 构建和功能：`final_build.log`、`ctest.log`。
 - Sanitizer：`asan_*`、`ubsan_*`、`tsan_*`。
 - 环境和门禁：`environment.log`、`shifu_doctor.log`、`perf_probe.log`、`check_source.log`、`docs_check.log`、`docs_prose_required.log`。
+
+## 11. 2026-12-09 系统级调优复测（SMT off / SMT on）
+
+### 11.1 目的、范围与口径
+
+- 目的：对 CPU 隔离、绑核、调频、SMT、C-state、大页、内存锁定、perf 权限和背景负载做完系统级调优后，重新执行 `md_acceptance` 全场景，比较 SMT off / SMT on 两套配置。
+- 每套配置执行一次 `--scenario all`：`--messages 1000000 --rounds 5 --jitter-seconds 60 --steady-seconds 60 --storm-seconds 10 --cpu 2 --consumer-cpu 3 --mlock`。
+- **jitter / steady 为 60s 快速版**（JSON 中 `duration_seconds=60`），字段名仍为 `jitter_30m` / `steady_1h`；不是正式 30 分钟 / 1 小时结论。
+- 两份原始 JSON：`evidence/tuned_smt_off_quick/all.json`、`evidence/tuned_smt_on_quick/all.json`；`profile` 均为 `required-short`，`overall_status=failed`。
+- 微基准 `md_benchmark --build-mode Release` 在 SMT on 配置下单独执行一次。
+
+### 11.2 实际生效的调优
+
+| 项目 | 状态 | 配置 |
+| --- | --- | --- |
+| CPU 隔离 | 已开启 | `isolcpus=2-7,10-15 nohz_full=2-7,10-15 rcu_nocbs=2-7,10-15 irqaffinity=0-1`（GRUB 持久化，重启确认） |
+| CPU 绑核 | 已开启 | `--cpu 2 --consumer-cpu 3`；隔离环境下绑核与不绑核 p50 基本持平 |
+| 调频 | performance | `scaling_governor=performance`、EPP=`performance`、`no_turbo=0` |
+| SMT | A/B | SMT on 与 SMT off 各一轮 |
+| C-state | 深睡眠禁用 | 48/48 个 `latency>0` 的 state 已 disable，POLL 保留 |
+| 大页 | 已启用 | `vm.nr_hugepages=1024`（2 MiB × 1024 = 2 GiB） |
+| 内存锁定 | 已启用 | `limits.d` 放开 memlock；`--mlock` 调用 `mlockall`，无失败告警 |
+| perf | 已放开 | `kernel.perf_event_paranoid=1`、`kernel.perf_event_mlock_kb=2048` |
+| 背景负载 | 限制在 housekeeping | 未绑定的桌面/IDE 进程落在 CPU 0-1、8-9，不进入基准核；进程未关闭 |
+
+### 11.3 结果总表
+
+| 场景 | SMT off | SMT on（推荐） |
+| --- | --- | --- |
+| `internal` 五轮 | p50 162–166ns、p99 859–961ns、p999 1,838–2,143ns、max 19.1–27.1µs；failed | p50 190–202ns、p99 416–974ns、p999 2,280–5,121ns、max 35.7–43.2µs；failed |
+| `shm` 五轮 | p50 426–435ns、p99 515–543ns、p999 4,124–4,455ns；failed | p50 458–472ns、p99 533–603ns、p999 4,219–4,583ns；failed |
+| `latency_breakdown` | 接入 17/19/80ns，分发 251/322/678ns，投递 627/3,834/8,191ns，e2e 900/8,191/8,191ns；passed | 接入 20/23/81ns，分发 368/705/1,554ns，投递 712/3,447/16,383ns，e2e 1,126/3,939/16,383ns；passed |
+| `peak_throughput` | 2.41M–2.69M msg/s，五轮 0 丢失；passed | 1.99M–2.04M msg/s，五轮 0 丢失；passed |
+| `jitter`（60s） | 30,000,000 条、0 丢失；p50 560 / p99 8,191 / p999 16,383ns；max 13.04ms、stddev 10,298ns；failed | 30,000,000 条、0 丢失；p50 643 / p99 2,440 / p999 16,383ns；max 162.9µs、stddev 773ns；**passed** |
+| `steady`（60s） | 30,000,000 条、0 丢失；p50 562 / p99 8,191ns；max 9.04ms；passed | 30,000,000 条、0 丢失；p50 641 / p99 2,402ns；max 174.0µs；passed |
+| `storm_3x`（10s） | 15,000,000 条、0 丢失；基线→风暴 p99 1,836→2,969ns；failed | 15,000,000 条、0 丢失；基线→风暴 p99 2,322→8,191ns；failed |
+| `consumer_scaling` | 1/5 通过，2/10/20 失败（10 消费者丢 2,479,959，20 消费者丢 8,937,782）；failed | 1/5 通过，2/10/20 失败（10 消费者丢 12,637，20 消费者丢 2,222,770）；failed |
+| `slow_consumer` | 正常消费者 p99 1,817ns vs 基线 3,130ns（−41.9%）；passed | 正常消费者 p99 2,466ns vs 基线 1,674ns（+47.3%）；failed |
+| `hot_update` | 更新调用 9,931ns；near/post p99 1,913/1,404ns（+26%/−7%）；failed | 更新调用 10,067ns；near/post p99 5,375/3,028ns（+200%/+69%）；failed |
+| `failover` | 21.063ms、lost=0；passed | 21.091ms、lost=0；passed |
+| `anomaly_traffic` / `replay_consistency` / `field_consistency` | 全部 passed；字段/哈希/顺序错误 0 | 全部 passed；字段/哈希/顺序错误 0 |
+| `resource_short`（30s） | CPU 99.96%、上下文切换 2.17 次/秒、RSS 增量 0；passed | CPU 99.96%、上下文切换 4.37 次/秒、RSS 增量 0；passed |
+
+两套配置的 `overall_status` 均为 `failed`，失败项集中在 `internal` p99/p999、`shm` p999、`storm_3x` p99、`consumer_scaling`、`hot_update`，以及 SMT on 下的 `slow_consumer`。
+
+### 11.4 结论
+
+- **峰值吞吐首次实现五轮全部零丢失**：SMT on 1.99M–2.04M msg/s、SMT off 2.41M–2.69M msg/s，均 passed。
+- **SMT on 的抖动和稳态长尾明显更好**：60s jitter stddev 773ns（通过 <1µs），steady p99 2.4µs；SMT off 的 jitter stddev 10,298ns（failed）。
+- **SMT off 峰值吞吐更高、单线程内部 p50 更低**（162–166ns vs 190–202ns），但抖动和长尾更差。
+- **上下文切换**从 12-03 的 10.87 次/秒降到 SMT off 2.17 次/秒、SMT on 4.37 次/秒，均通过 <10 次/秒。
+- 3 倍风暴在两种 SMT 配置下都未通过（p99 相对基线增幅 >20%），`consumer_scaling` 与 `hot_update` 也仍未通过。
+- 测试机热状态：`coretemp` 报 Core 0/1 约 94–100°C、Package 约 97–99°C，实际频率约 3.2–3.6GHz。用 12-03 旧二进制在当前环境重跑 `internal`，p50 也从 131ns 升到约 192ns，说明本轮绝对延迟受机器热状态与后台 IDE 负载影响；12-03 基线与本轮数值只能做方向性对照。
+
+### 11.5 微基准（SMT on 配置）
+
+| 场景 | 中位数吞吐 | p50 | p99 | p999 | 目标 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `custom_decode` | 2,440,996 msg/s | 371ns | 479ns | 3,254ns | met |
+| `custom_tcp_one_consumer` | 349,445 msg/s | 657.1µs | 3,548.9µs | 4,701.1µs | not met（<500k/s） |
+| `custom_tcp_kernel_latency` | 66,468 msg/s | 59.3µs | 512.5µs | 1,199.2µs | met |
+| `custom_tcp_journal` | 338,342 msg/s | 1,638.9µs | 9,008.0µs | 11,614.6µs | not met（p99 >250µs） |
+| `dispatcher_three_fast_one_slow` | 1,109,406 pub/s | 886.3µs | 13,751.6µs | 15,345.1µs | met（慢消费者最大拖慢 10.76%） |
+| `journal_replay` | 1,273,921 rec/s | — | — | — | met，哈希一致 |
+
+### 11.6 perf 缓存统计
+
+`kernel.perf_event_paranoid=1` 后 `perf stat` 可用。对 `md_acceptance --scenario internal --messages 2000000 --rounds 1 --cpu 2` 采集：
+
+| 事件 | 数值 |
+| --- | ---: |
+| cycles | 4,612,203,558 |
+| instructions | 4,331,393,510 |
+| IPC | 0.94 |
+| L1-dcache-loads | 973,977,094 |
+| L1-dcache-load-misses | 59,718,220（6.13%，命中率 93.9%） |
+| branches | 768,346,120 |
+| branch-misses | 9,185,191（1.20%） |
+
+L1d 命中率 93.9%，低于 99% 参考，仍标记未达标；该统计包含进程启动与内核时间，不是纯热循环口径。
+
+### 11.7 恢复系统
+
+如果不再需要调优状态，按以下命令恢复：
+
+```bash
+sudo ./scripts/bench_env.sh restore
+sudo sysctl -w vm.nr_hugepages=0
+sudo sysctl -w kernel.perf_event_paranoid=4
+sudo sysctl -w kernel.perf_event_mlock_kb=516
+sudo rm -f /etc/security/limits.d/99-md-bench.conf
+# 移除 isolcpus/nohz_full/rcu_nocbs/irqaffinity 后重新生成 GRUB 并重启
+sudo sed -i 's/ isolcpus=2-7,10-15 nohz_full=2-7,10-15 rcu_nocbs=2-7,10-15 irqaffinity=0-1//' /etc/default/grub
+sudo update-grub && sudo reboot
+```
+
+### 11.8 证据
+
+- `evidence/tuned_smt_off_quick/all.json`、`evidence/tuned_smt_on_quick/all.json`
+- 微基准与 perf 原始输出：`evidence/tuned_smt_on_quick/benchmark.txt`、`perf_internal.txt`、`perf_internal.json`
+- 环境快照：`/proc/cmdline`、`/sys/devices/system/cpu/smt/control`、`/proc/sys/vm/nr_hugepages`、`/proc/sys/kernel/perf_event_paranoid`
