@@ -1,0 +1,18 @@
+[Unit]
+Description=Apply low-latency benchmark environment (governor/turbo/SMT/C-state)
+Documentation=file:/usr/local/sbin/bench_env.sh --help
+After=local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=BENCH_ENV_PROFILE=turbo-on
+# 该文件可选，用于覆盖上面的默认 profile（turbo-on / turbo-off / restore）
+EnvironmentFile=-/etc/default/md-bench-env
+ExecStart=/usr/local/sbin/bench_env.sh ${BENCH_ENV_PROFILE}
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

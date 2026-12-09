@@ -1,0 +1,11 @@
+# CMake / build output
+build/
+cmake-build-*/
+out/
+
+# CMake generated files
+compile_commands.json
+CMakeUserPresets.json
+
+# Vendored backup directories
+third_party/*.vendor/
