@@ -3,4 +3,4 @@
 	url = https://github.com/quickfix/quickfix.git
 [submodule "third_party/wondertrader"]
 	path = third_party/wondertrader
-	url = https://github.com/IsaacjlWu/wondertrader-slim.git
+	url = https://github.com/isaacjlwu/wondertrader-slim.git

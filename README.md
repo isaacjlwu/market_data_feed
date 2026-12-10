@@ -181,7 +181,7 @@ third_party/quickfix     QuickFIX v1.16.0
 third_party/wondertrader WonderTrader v0.9.9-slim
 ```
 
-WonderTrader 使用 slim 仓库 `https://github.com/IsaacjlWu/wondertrader-slim.git`，只包含本项目需要的 API/Includes/ParserCTP/ParserXTP/Share/FasterLibs 源码与 LICENSE；完整上游仓库约 860M，且 CTP 版本不匹配，因此不使用整仓。
+WonderTrader 使用 slim 仓库 `https://github.com/isaacjlwu/wondertrader-slim.git`，只包含本项目需要的 API/Includes/ParserCTP/ParserXTP/Share/FasterLibs 源码与 LICENSE；完整上游仓库约 860M，且 CTP 版本不匹配，因此不使用整仓。
 
 从零构建并运行 Release 测试：
 
