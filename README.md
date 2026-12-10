@@ -479,7 +479,7 @@ in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端
 | `in_process_e2e` | `latency_breakdown`：进程内无网络 | 1,000,000 | 713ns | 4,010ns | 16,383ns |
 | `wire_to_process` | 需要网卡硬件时间戳与 PTP | — | — | — | 未接入 |
 
-`kernel_to_process` 包含 TCP 回环的内核收包、线程唤醒、解码、分发和下游消费，是软件收包链路的真实成本。最终配置已打开 CPU 隔离、hugepage 与 `mlock`，调频为 `powersave` + C-state 开启，该口径优于 2026-12-03 的 44.3/109.1/180.5µs。
+`kernel_to_process` 包含 TCP 回环的内核收包、线程唤醒、解码、分发和下游消费，是软件收包链路的真实成本。最终配置已打开 CPU 隔离、hugepage 与 `mlock`，调频为 `powersave` + C-state 开启。
 
 口径说明：
 
@@ -511,7 +511,7 @@ in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端
 
 | 指标 | 参考标准 | 当前结果（2026-12-09） | 状态 |
 | --- | --- | --- | --- |
-| 每秒报文处理数（MPS） | 峰值百万级 | 最终配置五轮 2.54M~3.59M msg/s，五轮均 0 丢失；12-03 基线为 3.48M~4.31M 但第 2 轮丢 293 条 | ✅ 达标（逐轮完整性，本地口径） |
+| 每秒报文处理数（MPS） | 峰值百万级 | 最终配置五轮 2.54M~3.59M msg/s，五轮均 0 丢失 | ✅ 达标（逐轮完整性，本地口径） |
 | 带宽吞吐量 | 25G/100G，利用率 <70% | 无生产网卡与物理链路，未测量 | 暂不支持（无硬件环境） |
 | 订阅容量 | 支持多下游、多品种 | 分发层 64 位订阅者位图、控制面 256 策略、路由按 `max_instrument_id` 直接寻址；未做大规模订阅压测 | 暂不支持（功能支持，规模未验证） |
 
@@ -543,23 +543,23 @@ in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端
 
 A/B 使用同一二进制、同一绑核（`--cpu 2 --consumer-cpu 3`）、同样静置 180s，只切换 governor / EPP / C-state；原始证据在 `evidence/ab_2026-12-09/`，完整结果见 `evidence/best_quick/all.json`。
 
-| 指标 | 12-03 未调优基线 | aggressive：performance + EPP performance + 关 C-state | 最终：powersave + balance_performance + C-state on |
-| --- | --- | --- | --- |
-| internal p50 | 131ns | 184–187ns | 129.5–145.1ns |
-| internal p999 | 168–429ns | 4,870–5,128ns | 555–1,735ns |
-| 峰值吞吐（5 轮） | 3.48M–4.31M/s，1 轮丢 293 | 2.27M–2.41M/s，0 丢失 | 2.54M–3.59M/s，0 丢失 |
-| 60s 抖动 stddev | 5,934ns（1800s） | 773ns | **756ns** |
-| 60s 稳态 p99 / 丢失 | 1,201ns（3600s）/ 丢 204,181 | 2,402ns / 0 | 1,438ns / 0 |
-| 静置后封装温度 | — | 99°C | **57–69°C** |
-| perf 推算单核频率 | 约 4.4GHz（反推） | 约 3.5GHz | **约 4.26GHz** |
-| 上下文切换 | 10.87 次/秒 | 4.37 次/秒 | **2.6 次/秒** |
-| 慢消费者 p99 增幅 | +62.7% | +47.3% | **−40%** |
-| 热更新 near / post p99 | +67% | +200% / +69% | **通过** |
+| 指标 | aggressive：performance + EPP performance + 关 C-state | 最终：powersave + balance_performance + C-state on |
+| --- | --- | --- |
+| internal p50 | 184–187ns | 129.5–145.1ns |
+| internal p999 | 4,870–5,128ns | 555–1,735ns |
+| 峰值吞吐（5 轮） | 2.27M–2.41M/s，0 丢失 | 2.54M–3.59M/s，0 丢失 |
+| 60s 抖动 stddev | 773ns | **756ns** |
+| 60s 稳态 p99 / 丢失 | 2,402ns / 0 | 1,438ns / 0 |
+| 静置后封装温度 | 99°C | **57–69°C** |
+| perf 推算单核频率 | 约 3.5GHz | **约 4.26GHz** |
+| 上下文切换 | 4.37 次/秒 | **2.6 次/秒** |
+| 慢消费者 p99 增幅 | +47.3% | **−40%** |
+| 热更新 near / post p99 | +200% / +69% | **通过** |
 
 结论：
 
-- aggressive 配置静置后仍保持 99°C，单核从约 4.4GHz 降到 3.5GHz，延迟和吞吐一起退化；`bench_env.sh turbo-on` 不应作为这台机器的验收配置。
-- 最终配置在保留 isolcpus、hugepages、memlock、perf 的前提下，达到 internal p50 129.5–145.1ns、峰值 3.59M msg/s、60s 抖动 756ns、稳态 0 丢失，整体最接近 12-03 冷却基线。
+- aggressive 配置静置后仍保持 99°C，单核约 3.5GHz，延迟和吞吐一起退化；`bench_env.sh turbo-on` 不应作为这台机器的验收配置。
+- 最终配置在保留 isolcpus、hugepages、memlock、perf 的前提下，达到 internal p50 129.5–145.1ns、峰值 3.59M msg/s、60s 抖动 756ns、稳态 0 丢失，整体优于 aggressive 配置。
 - 补充：aggressive 配置下 SMT off 峰值 2.41M–2.69M、SMT on 1.99M–2.04M；最终配置统一使用 SMT on，SMT off 不再作为推荐。
 - 微基准存在取舍：最终配置下 `custom_tcp_one_consumer` 批量 p50 约 2.14ms（powersave 爬频导致队列堆积），aggressive 配置为 657µs；主验收以 `md_acceptance` 为准。
 - `dispatcher_three_fast_one_slow` 在最终配置下触发“慢消费者拖慢 >20%”的微基准门禁，aggressive 配置为 10.76%；这是 powersave 的取舍，不是主验收失败项。
