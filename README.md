@@ -398,7 +398,7 @@ $ ./build/release/md_inspect norm --dir /dev/shm/md_readme_demo/norm --limit 6
 
 ## 4. 核心指标现状
 
-以下按行业通行的延迟、吞吐、可靠性、资源四个维度整理。当前数值来自 **2026-12-09 最终配置复测**（`powersave` + EPP `balance_performance` + C-state 开启 + SMT on + isolcpus/hugepages/memlock/perf），原始 JSON 见 `evidence/best_quick/all.json`。调频策略 A/B 证据在 `evidence/ab_2026-12-09/`；`performance` + EPP `performance` + 关 C-state 的 aggressive 配置和 SMT off/on 对照保留在 4.6 节，均已标记为未采用。
+以下按行业通行的延迟、吞吐、可靠性、资源四个维度整理。除 4.1.1 的 `kernel_to_process` 在 **2026-12-11 重新复测 10 轮**外，其余数值来自 **2026-12-09 最终配置复测**（`powersave` + EPP `balance_performance` + C-state 开启 + SMT on + isolcpus/hugepages/memlock/perf），原始 JSON 见 `evidence/best_quick/all.json`。调频策略 A/B 证据在 `evidence/ab_2026-12-09/`；`performance` + EPP `performance` + 关 C-state 的 aggressive 配置和 SMT off/on 对照保留在 4.6 节，均已标记为未采用。
 
 ### 4.0 测试环境与性能相关设置
 
@@ -471,15 +471,23 @@ kernel_to_process = consume_time_ns - kernel_receive_time_ns      # 当前可测
 in_process_e2e    = consume_time_ns - receive_time_ns             # 进程内端到端
 ```
 
-实测数据（5 轮取中位数）：
+实测数据（2026-12-11，两次独立进程各 5 轮，共 10 轮，展示逐轮范围）：
 
-| 口径 | 场景 | 每轮样本 | P50 | P99 | P999 |
+| 口径 | 场景 | 每轮有效样本 | P50 范围 | P99 范围 | P999 范围 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `kernel_to_process` | `custom_tcp_kernel_latency`：TCP 回环，发送侧每批间隔 100µs（约 8.2 万 msg/s），2 万条/轮 | 20,000 | 35.9µs | 54.2µs | 77.5µs |
-| `in_process_e2e` | `latency_breakdown`：进程内无网络 | 1,000,000 | 713ns | 4,010ns | 16,383ns |
+| `kernel_to_process` | `custom_tcp_kernel_latency`：TCP 回环，100µs pacing，`SO_TIMESTAMPNS` | 20,000 | 30.274–54.889µs | 207.055–818.749µs | 467.835µs–2.629ms |
+| `in_process_e2e` | `latency_breakdown`：进程内无网络，2026-12-09 结果 | 1,000,000 | 713ns | 4,010ns | 16,383ns |
 | `wire_to_process` | 需要网卡硬件时间戳与 PTP | — | — | — | 未接入 |
 
-`kernel_to_process` 包含 TCP 回环的内核收包、线程唤醒、解码、分发和下游消费，是软件收包链路的真实成本。最终配置已打开 CPU 隔离、hugepage 与 `mlock`，调频为 `powersave` + C-state 开启。
+`kernel_to_process` 包含 TCP 回环的内核收包、线程唤醒、解码、分发和下游消费，是软件收包链路的真实成本。本轮 10 轮共 200,000 个有效内核时间戳样本，两次运行均 `correctness=true`、错误列表为空；吞吐范围为 62,578.9–84,418.9 msg/s。原始结果见 `evidence/kernel_latency_20261211/run_1.json` 和 `run_2.json`。
+
+本轮 P99/P999 明显高于 2026-12-09 的 54.2µs/77.5µs，因此不使用中位数或旧值替代，所有逐轮结果均保留。本轮只复测该场景，没有同步采集温度、频率、调度或缺页轨迹，不能据此作单点归因，也不能将两组数字直接解释为代码回归。
+
+复现命令（独立执行两次，每次输出 5 轮）：
+
+```bash
+./build/release/md_benchmark --scenario custom_tcp_kernel_latency --build-mode Release
+```
 
 口径说明：
 
