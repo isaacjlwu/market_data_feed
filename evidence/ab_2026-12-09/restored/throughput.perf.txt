@@ -1,0 +1,12 @@
+
+ Performance counter stats for 'market_data_feed/build/inspect/md_acceptance --scenario throughput --messages 1000000 --rounds 5 --cpu 2 --consumer-cpu 3 --mlock --output market_data_feed/evidence/ab_2026-12-09/restored/throughput.json':
+
+    21,166,984,620      cycles                                                                
+    21,940,750,545      instructions                                                          
+
+       3.259804368 seconds time elapsed
+
+       3.473461000 seconds user
+       1.338423000 seconds sys
+
+

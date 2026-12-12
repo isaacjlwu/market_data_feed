@@ -1,0 +1,12 @@
+
+ Performance counter stats for 'market_data_feed/build/inspect/md_acceptance --scenario internal --messages 1000000 --rounds 5 --cpu 2 --mlock --output market_data_feed/evidence/ab_2026-12-09/tuned/internal.json':
+
+    13,571,936,607      cycles                                                                
+    16,385,833,358      instructions                                                          
+
+       3.875270181 seconds time elapsed
+
+       1.811692000 seconds user
+       2.061070000 seconds sys
+
+

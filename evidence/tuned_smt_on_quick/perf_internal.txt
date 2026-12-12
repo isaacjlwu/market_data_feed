@@ -1,0 +1,18 @@
+
+ Performance counter stats for './build/inspect/md_acceptance --scenario internal --messages 2000000 --rounds 1 --cpu 2':
+
+     4,612,203,558      cycles                                                                
+     4,331,393,510      instructions                                                          
+        56,407,466      cache-references                                                      
+        45,200,174      cache-misses                                                          
+       973,977,094      L1-dcache-loads                                                       
+        59,718,220      L1-dcache-load-misses                                                 
+       768,346,120      branches                                                              
+         9,185,191      branch-misses                                                         
+
+       1.405680207 seconds time elapsed
+
+       1.032656000 seconds user
+       0.381652000 seconds sys
+
+

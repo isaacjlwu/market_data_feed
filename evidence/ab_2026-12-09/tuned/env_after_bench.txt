@@ -1,0 +1,9 @@
+time=2026-12-09T18:22:32+08:00
+cmdline=BOOT_IMAGE=/boot/vmlinuz-7.0.0-44-generic root=UUID=daee5f69-63b0-4cfc-91a4-72687201cbf1 ro quiet splash isolcpus=2-7,10-15 nohz_full=2-7,10-15 rcu_nocbs=2-7,10-15 irqaffinity=0-1 vt.handoff=7
+smt=on
+online=0-15
+governor=performance
+epp=performance
+no_turbo=0
+pkg_temp=94000
+core0_temp=89000
