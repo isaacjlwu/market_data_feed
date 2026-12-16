@@ -21,7 +21,9 @@ inline constexpr std::size_t kOrderCapacity = 1024;
 enum class ArrivalMode : std::uint8_t {
   None = 0,        // No wire timestamp available.
   SdkKernel = 1,   // eBPF TC ingress software timestamp (or sender NIC HW RX ts).
-  DpdkHardware = 2 // NIC hardware RX timestamp via DPDK rte_eth_timesync_read_rx_timestamp.
+  DpdkHardware = 2, // NIC hardware RX timestamp via DPDK rte_eth_timesync_read_rx_timestamp.
+  DpdkSoftware = 3  // Software stamp taken right after rte_eth_rx_burst() returned.
+                    // No wire time: measures poll->publish only, for NICs without PTP.
 };
 
 struct NormalizedTick {

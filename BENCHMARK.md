@@ -782,6 +782,7 @@ sudo ./scripts/dpdk_bind_nic.sh --list
 # 绑（只给非管理网卡；单网卡时代码会 REFUSED 并给出替代方案）
 sudo ./scripts/dpdk_bind_nic.sh --pci 0000:3b:00.0                    # 默认 vfio-pci
 sudo ./scripts/dpdk_bind_nic.sh --pci 0000:3b:00.0 --driver uio_pci_generic   # 无 IOMMU 时
+sudo ./scripts/dpdk_bind_nic.sh --pci 0000:3b:00.0 --driver igb_uio            # 无 IOMMU 时的另一选择（igb_uio 已加载则直接可用）
 sudo ./scripts/dpdk_bind_nic.sh --pci 0000:3b:00.0 --dry-run          # 只看要做什么
 
 # 交还内核（恢复 SSH；--rebind 指定原驱动）
@@ -802,11 +803,14 @@ ethtool -T eth1 | grep -E 'Hardware Receive|PTP Hardware Clock'
 $DEVBIND --status
 sudo ip link set eth1 down
 
-# 3) 绑定：有 IOMMU 用 vfio-pci（推荐），否则 uio_pci_generic
+# 3) 绑定：有 IOMMU 用 vfio-pci（推荐），否则 igb_uio / uio_pci_generic
 sudo modprobe vfio-pci
 sudo ip link set eth1 down
 sudo "$DEVBIND" --bind=vfio-pci 0000:3b:00.0
-# 无 IOMMU： sudo modprobe uio_pci_generic && sudo "$DEVBIND" --bind=uio_pci_generic 0000:3b:00.0
+# 无 IOMMU（云主机常见：ls /sys/class/iommu 为空）二选一：
+#   sudo modprobe igb_uio         && sudo "$DEVBIND" --bind=igb_uio 0000:3b:00.0
+#   sudo modprobe uio_pci_generic && sudo "$DEVBIND" --bind=uio_pci_generic 0000:3b:00.0
+#   ⚠️ 这两种用户态驱动强制 IOVA=PA，绑定后跑 DPDK **一律不能加 --no-huge**（§8.8.9）
 
 # 4) 确认已绑定，并记下在 DPDK 里的端口号（0 起）
 sudo "$DEVBIND" --status
@@ -835,6 +839,9 @@ sudo build/dpdk/dpdk_md_feed -l 2-3 -n 4 --file-prefix mdfeed -- \
 | `--capacity` | 4096 | SHM 队列深度；**没有下游消费者时要调大**，否则写满后不再产生新样本 |
 | `--queue` | `/quant_live_ticks_v1` | SHM 队列名（与 `oms` 一致） |
 | `--drop-when-full` | 关 | 队列满时单次尝试后丢弃（新增），`dropped_full` 计数，避免忙等卡住 |
+| `--sw-timestamp` | 关 | 网卡没有 PTP 时钟（virtio / `net_pcap` / 无 PTP 的 consumer 网卡）时，在 `rte_eth_rx_burst` 返回后立即用 `CLOCK_MONOTONIC` 打戳：`no_hw_ts` 归零、`samples` 有值、`arrival_mode=DpdkSoftware`。口径变为 **poll→publish**（不含线路传输，叠加一个 burst 间隔的偏差），**不能与硬件时间戳数字混比** |
+
+> `--sw-timestamp` 只用于“没有硬件时间戳时看趋势、验证优化是否有效”。基准数字仍必须走硬件时间戳路径（先按 §8.8.4 用 `ethtool -T` 确认 `Hardware Receive`）。
 
 > 说明：`dpdk_md_feed` 是 busy-poll 独占核，`-l` 挑的 lcore 不要和 `oms`/eBPF 采集器共用，且要配合 `isolcpus`/NUMA/SMT 一起规划（核位划分与验证命令见 §8.12）。
 > 启动时会 `shm_unlink` 再重建队列，所以**先起接收端、后起 `oms`**。
@@ -905,9 +912,17 @@ sudo ./scripts/dpdk_bind_nic.sh --pci 0000:af:00.0
 
 启动回放（`--` 之后是 pktgen 自己的参数；`-s 0:<pcap>` = 给端口 0 加载 pcap）：
 
+> 三条硬约束（均已实测，违反会直接起不来）：
+> 1. **`-l` 的第一个核是 EAL 的 initial lcore，不能再分配给端口**。`-l 2-5 -m "[2:3].0"` 会报 `Error can not use initial lcore for a port / The initial lcore is 2`；端口只取 `-l` 里第 2 个及以后的核，即 `-m "[3:4].0"`。
+> 2. **pktgen 必须有 TTY**。用管道/重定向喂 stdin 只会得到 `scrn_constructor: tcgetattr failed`，一行都不执行；脚本、CI、`ssh -T` 这类无终端场景必须用 `script -qec '...' /dev/null` 包一层。
+> 3. **无 IOMMU 的机器（云主机常见）网卡只能绑 `igb_uio`/`uio_pci_generic`**，EAL 会被强制成 `IOVA mode 'PA'`，此时**不能加 `--no-huge`**（会 `FATAL: Cannot use IOVA as 'PA'`，见 §8.8.9），必须留大页。
+
 ```bash
 sudo ./build/app/pktgen -l 2-5 -n 4 --file-prefix pktgen -- \
-  -P -m "[2:3].0" -s 0:itch_200k.pcap
+  -P -m "[3:4].0" -s 0:itch_200k.pcap
+
+# 无终端时（脚本 / 非交互 SSH）套一层 pty
+sudo script -qec './build/app/pktgen -l 2-5 -n 4 --file-prefix pktgen -- -P -m "[3:4].0" -s 0:itch_200k.pcap' /dev/null
 ```
 
 进入交互命令行后按顺序输入（**先限速再 start，否则会按线速打满**）：
@@ -924,9 +939,9 @@ quit
 
 | pktgen 参数/命令 | 说明 |
 | --- | --- |
-| `-l 2-5` | pktgen 自己用的 lcore，**不要和接收端/oms 用同一批核** |
+| `-l 2-5` | pktgen 自己用的 lcore，**不要和接收端/oms 用同一批核**；**首核（这里是 2）留给 EAL 主线程，不能分给端口** |
 | `-n 4` | 内存通道数，按主机实际填 |
-| `-m "[2:3].0"` | 用 lcore 2、3 收发端口 0 |
+| `-m "[3:4].0"` | lcore 3 收、lcore 4 发端口 0（写成 `[2:3]` 会撞 initial lcore 直接退出） |
 | `-P` | 网口置 promiscuous |
 | `-s 0:file.pcap` | 给端口 0 加载 pcap（pcap 模式，按帧原样发送） |
 | `-j 9000` | 可选：开 jumbo（需 pcap 也用 `--mtu 8950` 重新生成） |
@@ -944,11 +959,11 @@ quit
 ```bash
 # 真行情回放：地址在 pcap 内，cmd 文件只管速率
 sudo ./build/app/pktgen -l 2-5 -n 4 --file-prefix pktgen -- \
-  -P -m "[2:3].0" -s 0:itch_200k.pcap -f /path/to/scripts/pktgen/moldudp_replay.cmd
+  -P -m "[3:4].0" -s 0:itch_200k.pcap -f /path/to/scripts/pktgen/moldudp_replay.cmd
 
 # 合成 UDP 打流：地址由 cmd 文件指定，改文件里的 4 个地址字段即可
 sudo ./build/app/pktgen -l 2-5 -n 4 --file-prefix pktgen -- \
-  -P -m "[2:3].0" -f /path/to/scripts/pktgen/udp_gen.cmd
+  -P -m "[3:4].0" -f /path/to/scripts/pktgen/udp_gen.cmd
 ```
 
 > 二进制路径依构建方式而定：meson 构建在 `build/app/pktgen`；用 `./configure && make` 的旧路径是 `app/app/x86_64-native-linux-gcc/pktgen`。跑不起来时先 `find . -name pktgen -type f`。
@@ -1045,6 +1060,9 @@ timeout -s TERM 12 build/dpdk/dpdk_md_feed \
 | `ticks>0` 但 `samples=0` | 只是缺硬件时间戳，不是解码问题 |
 | `samples` 不再增长 / `dropped_full` 增长 | SHM 队列满：调大 `--capacity`，或按 §8.9 起 `oms` 消费者 |
 | 延迟出现几百 ms 的高位数 | 起始校准用了错误时钟域（`clock offset` 异常），或 NIC PTP 与 MONO 漂移过大；缩短 `--recalibrate-sec` |
+| `EAL: FATAL: Cannot use IOVA as 'PA' since physical addresses are not available` | 网卡已绑 `igb_uio`/`uio_pci_generic`（强制 PA IOVA）却加了 `--no-huge`：去掉 `--no-huge` 留出大页；确实要走无大页，必须同时 `--no-pci` 改用 `--vdev=net_pcap0`（§8.8.8） |
+| `scrn_constructor: tcgetattr failed`（pktgen） | 没有 TTY：用 `script -qec '...' /dev/null` 或真终端启动 |
+| `Error can not use initial lcore for a port`（pktgen） | `-m` 用了 `-l` 的首核：`-l 2-5` 配 `-m "[3:4].0"`，端口核必须从第 2 个核起 |
 
 一键包装（等价于 8.8.5，自动带 EAL 参数）：
 
@@ -1147,7 +1165,7 @@ sudo ./scripts/bench_host_run.sh env                           # 大页/绑卡/�
 | 层 | 做法 | 作用 |
 | --- | --- | --- |
 | ① 内核隔离 | `isolcpus=2-3 nohz_full=2-3 rcu_nocbs=2-3`（§8.11 第 8 项，需重启） | 让调度器**根本不用**这些核跑普通任务，也没有 tick/RCU 回调 |
-| ② DPDK 自身绑核 | EAL `-l 2-3`（每 lcore 一个 pthread 绑死）；pktgen `-m "[2:3].0"` | DPDK 启动时就把主/工作线程钉在指定核上 |
+| ② DPDK 自身绑核 | EAL `-l 2-3`（每 lcore 一个 pthread 绑死）；pktgen `-m "[3:4].0"`（`-l` 首核留给 EAL，不能分给端口） | DPDK 启动时就把主/工作线程钉在指定核上 |
 | ③ 非 DPDK 进程 | `taskset -c 0-1 ./oms ...` 或 systemd `CPUAffinity=0 1` | 把 oms/采集器/脚本赶到 housekeeping 核，别和 poll 核抢 |
 
 **推荐核位划分（以 16 核、单机双网卡为例）**
@@ -1156,9 +1174,9 @@ sudo ./scripts/bench_host_run.sh env                           # 大页/绑卡/�
 | --- | --- | --- |
 | OS / 中断 / ssh / oms / eBPF 采集 | `0-1` | housekeeping，IRQ 也全在这里（§8.11 第 5 项） |
 | `dpdk_md_feed`（接收） | `2-3` | 实际只用 1 个 RX 核也建议留 2 个给 EAL 主线程 |
-| `pktgen`（发送） | `4-5` | `-m "[4:5].0"` 一收一发；**两机部署时在发送机上可用 2-3** |
+| `pktgen`（发送） | `-l 3-6`，端口用 `4-5` | `-m "[4:5].0"` 一收一发；`-l` 首核 3 留给 EAL，**不能写成 `-l 4-5 -m "[4:5].0"`**；两机部署时在发送机上可用 `-l 2-5 -m "[3:4].0"` |
 
-> 单机同时跑 pktgen + 接收端时必须分开：`pktgen -l 4-5 -m "[4:5].0"`、`dpdk_md_feed -l 2-3`，并且两口分别绑不同网卡。别把同一个核同时给两边。
+> 单机同时跑 pktgen + 接收端时必须分开：`pktgen -l 3-6 -m "[4:5].0"`、`dpdk_md_feed -l 2`，并且两口分别绑不同网卡。别把同一个核同时给两边。
 
 **NUMA：核和网卡要在同一个 node**
 
@@ -1217,12 +1235,12 @@ taskset -pc 0-1 "$(pgrep -x oms)"
 ```text
 发送机 TX (40G/10G 网卡, 绑 DPDK)           接收机 RX (双网卡: 管理 + DPDK)
   pktgen -s 0:pcap  ─────── 直连或同交换机 ───▶  网卡B(绑 vfio) ─ dpdk_md_feed ─┬→ SHM /quant_live_ticks_v1
-  lcore 2-3                                   网卡A(内核, SSH)                  └→ (可选) oms: strategy→risk→order_manager
+  lcore 2-5 / port 3-4                        网卡A(内核, SSH)                  └→ (可选) oms: strategy→risk→order_manager
 ```
 
 | 机器 | 角色 | 核位 | 网卡 |
 | --- | --- | --- | --- |
-| TX | 打流 | `2-3`（`-m "[2:3].0"`） | 1 张专用（绑 DPDK） |
+| TX | 打流 | `-l 2-5`，端口用 `3-4`（`-m "[3:4].0"`，首核 2 留给 EAL） | 1 张专用（绑 DPDK） |
 | RX | 接收 + T2O | `dpdk_md_feed` 用 `2-3`；oms 用 `4,5,6` | ≥2 张：A 管理/SSH（**不绑**），B 收行情（绑 DPDK） |
 
 RX **只有一张网卡时不绑**，改用 §8.8.8 的 `--vdev=net_pcap0` 做功能验证。
@@ -1318,13 +1336,14 @@ taskset -c 6 ./build/live/live_order_manager config/openctp_7x24.ini > /tmp/oms_
 
 ```bash
 # 主用：pktgen（pcap 模式 + 命令文件限速）
+#   -m 必须从 -l 的第 2 个核起（首核是 EAL 的，写成 [2:3] 会 "can not use initial lcore" 直接退出）
+#   无 TTY 时套 script -qec，否则只有 "scrn_constructor: tcgetattr failed"
 cd ~/Pktgen-DPDK
-sudo ./build/app/pktgen -l 2-5 -n 4 --file-prefix pktgen -- \
-  -P -m "[2:3].0" -s 0:itch_200k.pcap -f /path/to/scripts/pktgen/moldudp_replay.cmd
+sudo script -qec './build/app/pktgen -l 2-5 -n 4 --file-prefix pktgen -- -P -m "[3:4].0" -s 0:/path/to/itch_200k.pcap -f /path/to/scripts/pktgen/moldudp_replay.cmd' /dev/null
 # 交互界面：set 0 rate 10 → start 0 → page main（观察 pps/Mbps/errors）
 
-# 备选：单网卡/云主机用 tcpreplay（不绑卡、不断网）
-sudo tcpreplay -i eth0 --preload-pcap --mbps 100 --loop 0 itch_200k.pcap
+# 备选：单网卡/云主机用 tcpreplay（不绑卡、不断网；管理网卡被 DPDK 占用时改走剩下那张）
+sudo tcpreplay -i eth1 --preload-pcap --mbps 100 --loop 0 itch_200k.pcap
 ```
 
 **速率阶梯**（每档跑 60 s，各自存一份日志）：`rate 10 → 30 → 50 → 80`，同时观察接收端 `dropped_full`（>0 说明打过头或队列太小）与 `decode_errors`（必须恒为 0）。

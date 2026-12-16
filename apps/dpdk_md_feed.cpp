@@ -16,6 +16,10 @@
 // Usage:
 //   sudo ./dpdk_md_feed -- -l 2 --socket-mem 512 --file-prefix mdfeed \
 //       --port-id 0 --queue-id 0 --udp-port 6000 --stats-interval-sec 5
+//   --sw-timestamp 1: NIC has no PTP clock (virtio, net_pcap, ...), stamp the
+//       packet in software right after rte_eth_rx_burst() so latency samples
+//       still get produced. Those samples cover poll->publish only and are not
+//       comparable with hardware-timestamp numbers.
 // (Everything before the first `--` is passed to rte_eal_init.)
 
 #include <market/dpdk/dpdk_md_pipeline.h>
@@ -126,6 +130,11 @@ struct AppConfig {
   // push attempt + drop keeps receiving (and keeps the decode/latency loop
   // running) instead of spinning, exactly like MD_PUBLISH_DROP in openctp_md.
   bool drop_when_full{false};
+  // NICs without a PTP clock (virtio, net_pcap, ...) never deliver a hardware
+  // RX timestamp. With this on, the packet is stamped in software right after
+  // the burst comes back, so latency samples exist; the measurement then starts
+  // at poll time, not on the wire.
+  bool sw_timestamp{false};
 };
 
 // Per-packet NIC RX timestamp plumbing.
@@ -329,6 +338,8 @@ int main(int argc, char** argv) {
   cfg.recalibrate_sec = std::stoi(flag_value(app_argc, app_argv, "recalibrate-sec", "30"));
   cfg.drop_when_full = !flag_value(app_argc, app_argv, "drop-when-full", "0").empty() &&
                        flag_value(app_argc, app_argv, "drop-when-full", "0") != "0";
+  cfg.sw_timestamp = !flag_value(app_argc, app_argv, "sw-timestamp", "0").empty() &&
+                     flag_value(app_argc, app_argv, "sw-timestamp", "0") != "0";
 
   if (rte_eth_dev_count_avail() == 0)
     throw std::runtime_error("no DPDK ports available");
@@ -373,6 +384,10 @@ int main(int argc, char** argv) {
                "[dpdk_md] running: port=%u queue=%u udp_port=%u queue=%s capacity=%zu\n",
                cfg.port_id, cfg.queue_id, cfg.udp_port, cfg.queue_name.c_str(),
                cfg.queue_capacity);
+  if (cfg.sw_timestamp)
+    std::fprintf(stderr,
+                 "[dpdk_md] sw_timestamp=on (origin=poll, no wire time; "
+                 "not comparable with hardware-timestamp runs)\n");
 
   while (g_stop.load() == 0) {
     struct rte_mbuf* bufs[32];
@@ -417,10 +432,20 @@ int main(int argc, char** argv) {
       // (software vdevs such as net_pcap, or a NIC without PTP). Treating it as
       // valid would fabricate a multi-hour latency, so reject it explicitly.
       if (have_hw_ts && wire_nic_ns == 0) have_hw_ts = false;
-      if (!have_hw_ts) ++win.no_hw_ts;
+      // Software fallback: no NIC timestamp at all (virtio / net_pcap / NIC
+      // without PTP). Stamp the burst in userspace so latency samples exist.
+      // The origin is poll time, so this excludes wire transit and adds up to
+      // one burst interval of skew.
+      bool have_sw_ts = false;
+      if (!have_hw_ts && cfg.sw_timestamp) {
+        wire_nic_ns = mono_now_ns();  // already CLOCK_MONOTONIC: no offset needed
+        have_sw_ts = true;
+      }
+      if (!have_hw_ts && !have_sw_ts) ++win.no_hw_ts;
 
       const std::int64_t wire_mono_ns =
-          have_hw_ts ? static_cast<std::int64_t>(wire_nic_ns) + clock_offset : 0;
+          have_hw_ts ? static_cast<std::int64_t>(wire_nic_ns) + clock_offset
+                     : (have_sw_ts ? static_cast<std::int64_t>(wire_nic_ns) : 0);
       const std::int64_t callback_mono = static_cast<std::int64_t>(mono_now_ns());
 
       const std::span<const std::uint8_t> frame(data, len);
@@ -432,13 +457,15 @@ int main(int argc, char** argv) {
         for (const auto& e : events) {
           auto tick = md::dpdk::to_normalized(
               e, tick_counter, 0 /*instrument seq*/, callback_mono, wire_mono_ns,
-              have_hw_ts ? live::ArrivalMode::DpdkHardware : live::ArrivalMode::None);
+              have_hw_ts ? live::ArrivalMode::DpdkHardware
+                         : (have_sw_ts ? live::ArrivalMode::DpdkSoftware
+                                       : live::ArrivalMode::None));
           constexpr std::size_t kMaxAttempts = 10000;
           for (std::size_t attempt = 0; attempt < kMaxAttempts; ++attempt) {
             tick.published_mono_ns = static_cast<std::int64_t>(mono_now_ns());
             if (queue.try_push(tick)) {
               ++win.ticks_published;
-              if (have_hw_ts)
+              if (have_hw_ts || have_sw_ts)
                 win.add(tick.published_mono_ns - tick.wire_arrival_mono_ns);
               break;
             }
