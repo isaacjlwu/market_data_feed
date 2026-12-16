@@ -1,6 +1,7 @@
 #include "market/live/config.h"
 #include "market/live/protocol.h"
 #include "market/live/shm_spsc.h"
+#include "market/live/thread_affinity.h"
 #include "market/mmap_journal.h"
 
 #include "ThostFtdcMdApi.h"
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -71,6 +73,12 @@ Settings load_settings(const std::string& path) {
   const live::Config config(path);
   Settings settings;
   settings.front_address = config.get("md.front_address");
+  // Benchmark convenience: point the SDK at a replay bridge without editing the
+  // credential-bearing config file. Format: MD_FRONT_ADDRESS=tcp://host:port
+  if (const char* front_override = std::getenv("MD_FRONT_ADDRESS");
+      front_override != nullptr && *front_override != '\0') {
+    settings.front_address = front_override;
+  }
   settings.broker_id = config.get("md.broker_id");
   settings.user_id = config.get("md.user_id");
   settings.password = config.get("md.password");
@@ -79,6 +87,25 @@ Settings load_settings(const std::string& path) {
       config.get("md.raw_journal_dir", "/dev/shm/quant_live_md_raw");
   settings.exchange_id = config.get("md.exchange_id");
   settings.instruments = config.list("md.instruments");
+  // Benchmark convenience: override the instrument list from the environment so
+  // a run can subscribe to many contracts without touching the credential-
+  // bearing config file. Format: MD_INSTRUMENTS=rb2605,i2605,TA603
+  if (const char* override_list = std::getenv("MD_INSTRUMENTS");
+      override_list != nullptr && *override_list != '\0') {
+    settings.instruments.clear();
+    std::string current;
+    for (const char ch : std::string(override_list)) {
+      if (ch == ',' || ch == ' ' || ch == ';' || ch == '\t' || ch == '\n') {
+        if (!current.empty()) {
+          settings.instruments.push_back(current);
+          current.clear();
+        }
+      } else {
+        current.push_back(ch);
+      }
+    }
+    if (!current.empty()) settings.instruments.push_back(current);
+  }
   settings.queue_capacity =
       config.number<std::size_t>("md.queue_capacity", live::kTickCapacity);
   settings.segment_bytes = config.number<std::uint64_t>(
@@ -188,6 +215,7 @@ class OpenCtpMdSpi final : public CThostFtdcMdSpi {
     journal_options.segment_bytes = settings_.segment_bytes;
     instrument_states_.reserve(instrument_names_.size());
     subscription_pointers_.reserve(instrument_names_.size());
+    first_tick_logged_.assign(instrument_names_.size(), 0);
     for (std::size_t index = 0; index < instrument_names_.size(); ++index) {
       const auto& instrument = instrument_names_[index];
       InstrumentState state;
@@ -269,13 +297,23 @@ class OpenCtpMdSpi final : public CThostFtdcMdSpi {
   void OnRspSubMarketData(CThostFtdcSpecificInstrumentField* instrument,
                           CThostFtdcRspInfoField* info, int, bool is_last) override {
     if (is_error(info)) {
-      std::string name = instrument == nullptr
-                             ? std::string("<unknown>")
-                             : std::string(fixed_text(instrument->InstrumentID));
-      fail("subscription failed for " + name + ": " + error_description(info));
-      return;
+      // Contracts that do not exist in this environment are rejected
+      // individually; keep the rest so a broad candidate list can be probed.
+      const std::string name = instrument == nullptr
+                                   ? std::string("<unknown>")
+                                   : std::string(fixed_text(instrument->InstrumentID));
+      ++subscription_failures_;
+      std::cerr << "[openctp_md] subscribe rejected: " << name << ": "
+                << error_description(info) << std::endl;
+    } else {
+      ++subscription_successes_;
     }
-    if (is_last) std::clog << "[openctp_md] subscription responses complete" << std::endl;
+    if (is_last) {
+      std::clog << "[openctp_md] subscription responses complete: ok="
+                << subscription_successes_ << " rejected=" << subscription_failures_
+                << std::endl;
+      if (subscription_successes_ == 0) fail("every subscription was rejected");
+    }
   }
 
   void OnRspError(CThostFtdcRspInfoField* info, int request_id, bool) override {
@@ -290,10 +328,20 @@ class OpenCtpMdSpi final : public CThostFtdcMdSpi {
       const std::string_view instrument = fixed_text(field->InstrumentID);
       const auto found = instrument_indices_.find(instrument);
       if (found == instrument_indices_.end()) {
-        fail("received unsubscribed or invalid instrument: " + std::string(instrument));
+        // The front can push a tick for an instrument that is not in the
+        // subscription list (stale/delisted contract on the replay server).
+        // Warn once and keep recording instead of aborting a long session.
+        if (unknown_instrument_ticks_++ == 0) {
+          std::cerr << "[openctp_md] ignoring tick for unknown instrument: "
+                    << instrument << std::endl;
+        }
         return;
       }
       InstrumentState& state = instrument_states_[found->second];
+      if (first_tick_logged_[found->second] == 0) {
+        first_tick_logged_[found->second] = 1;
+        std::clog << "[openctp_md] first tick: " << instrument << std::endl;
+      }
       const std::uint64_t tick_id = ++tick_id_;
       const std::uint64_t instrument_sequence = ++state.sequence;
       const std::int64_t source_time_ns = exchange_time_ns(*field);
@@ -338,6 +386,7 @@ class OpenCtpMdSpi final : public CThostFtdcMdSpi {
       tick.turnover = field->Turnover;
       tick.volume = static_cast<std::int64_t>(field->Volume);
       publish(tick);
+      log_progress();
     } catch (const std::exception& error) {
       fail(std::string("market data callback failed: ") + error.what());
     } catch (...) {
@@ -353,14 +402,55 @@ class OpenCtpMdSpi final : public CThostFtdcMdSpi {
   };
 
   void publish(live::NormalizedTick& tick) {
+    // Recording-only runs have no SHM consumer; blocking on a full queue would
+    // stall the SDK callback thread and kill the feed. MD_PUBLISH_DROP=1 makes
+    // a failed push a dropped sample instead of a fatal error.
+    static const bool drop_when_full = [] {
+      const char* value = std::getenv("MD_PUBLISH_DROP");
+      return value != nullptr && *value != '0';
+    }();
     constexpr std::size_t kMaxPushAttempts = 10'000;
     for (std::size_t attempt = 0; attempt < kMaxPushAttempts; ++attempt) {
       tick.published_mono_ns = live::monotonic_now_ns();
-      if (queue_.try_push(tick)) return;
+      if (queue_.try_push(tick)) {
+        static const bool trace = [] {
+          const char* value = std::getenv("MD_TRACE");
+          return value != nullptr && *value != '0';
+        }();
+        if (trace) {
+          std::clog << "[md_trace] tick_id=" << tick.tick_id
+                    << " cb_ns=" << tick.callback_mono_ns
+                    << " pub_ns=" << tick.published_mono_ns << '\n';
+        }
+        return;
+      }
+      if (drop_when_full) {
+        ++dropped_ticks_;
+        return;
+      }
       if (attempt + 1 != kMaxPushAttempts) std::this_thread::yield();
     }
     fail("tick SHM queue remained full after bounded spin; tick_id=" +
          std::to_string(tick.tick_id));
+  }
+
+  // Prints throughput every ~5 seconds so a long recording can be monitored and
+  // the "1,000,000 messages" target can be judged without inspecting the pcap.
+  void log_progress() {
+    const std::int64_t now = live::monotonic_now_ns();
+    if (last_stats_ns_ == 0) {
+      last_stats_ns_ = now;
+      last_stats_ticks_ = tick_id_;
+      return;
+    }
+    if (now - last_stats_ns_ < 5'000'000'000LL) return;
+    const double seconds = static_cast<double>(now - last_stats_ns_) / 1e9;
+    const double rate = static_cast<double>(tick_id_ - last_stats_ticks_) / seconds;
+    std::clog << "[openctp_md] ticks=" << tick_id_ << " rate="
+              << static_cast<std::int64_t>(rate) << "/s dropped=" << dropped_ticks_
+              << std::endl;
+    last_stats_ns_ = now;
+    last_stats_ticks_ = tick_id_;
   }
 
   void fail(std::string message) noexcept {
@@ -388,7 +478,14 @@ class OpenCtpMdSpi final : public CThostFtdcMdSpi {
   std::unordered_map<std::string, std::size_t, TransparentStringHash, std::equal_to<>>
       instrument_indices_{};
   std::uint64_t tick_id_{0};
+  std::uint64_t dropped_ticks_{0};
+  std::uint64_t unknown_instrument_ticks_{0};
+  std::int64_t last_stats_ns_{0};
+  std::uint64_t last_stats_ticks_{0};
   int request_id_{0};
+  int subscription_successes_{0};
+  int subscription_failures_{0};
+  std::vector<char> first_tick_logged_{};
   std::atomic<bool> running_{true};
   std::atomic<bool> failed_{false};
   mutable std::mutex fatal_mutex_{};
@@ -440,6 +537,7 @@ int run(const std::string& config_path) {
   api->RegisterSpi(&spi);
   api->RegisterFront(settings.front_address.data());
   api->Init();
+  live::apply_thread_affinity_from_env();
   std::clog << "[openctp_md] initialized; tick queue=" << live::kTickQueue
             << ", raw_journal_dir=" << settings.raw_journal_dir << std::endl;
 

@@ -14,6 +14,16 @@ inline constexpr char kOrderEventQueue[] = "/quant_live_order_events_v1";
 inline constexpr std::size_t kTickCapacity = 4096;
 inline constexpr std::size_t kOrderCapacity = 1024;
 
+// Provenance of NormalizedTick::wire_arrival_mono_ns. Lets downstream latency
+// statistics (e.g. oms T2O) distinguish how the wire-arrival timestamp was
+// obtained, because the SDK and DPDK paths capture it from different sources
+// and clock domains.
+enum class ArrivalMode : std::uint8_t {
+  None = 0,        // No wire timestamp available.
+  SdkKernel = 1,   // eBPF TC ingress software timestamp (or sender NIC HW RX ts).
+  DpdkHardware = 2 // NIC hardware RX timestamp via DPDK rte_eth_timesync_read_rx_timestamp.
+};
+
 struct NormalizedTick {
   std::uint64_t tick_id{0};
   std::uint64_t instrument_sequence{0};
@@ -35,6 +45,12 @@ struct NormalizedTick {
   double open_interest{0};
   double turnover{0};
   std::int64_t volume{0};
+  // Market-data packet arrival at the physical NIC, on CLOCK_MONOTONIC.
+  // SDK path: eBPF TC ingress timestamp. DPDK path: calibrated NIC HW RX ts.
+  // 0 means unavailable; downstream must not treat it as a valid start point.
+  std::int64_t wire_arrival_mono_ns{0};
+  std::uint8_t arrival_mode{static_cast<std::uint8_t>(ArrivalMode::None)};
+  std::uint8_t reserved_wire[7]{};
 };
 
 enum class Side : std::uint8_t { Buy = 1, Sell = 2 };

@@ -9,3 +9,6 @@ CMakeUserPresets.json
 
 # Vendored backup directories
 third_party/*.vendor/
+
+# Local market-data captures (pcap / journal / run logs, hundreds of MB)
+recordings/

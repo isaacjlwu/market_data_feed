@@ -39,9 +39,6 @@ using md::custom::DecodedFrame;
 
 constexpr std::size_t kWarmupMessages = 100000;
 constexpr std::size_t kMeasuredMessages = 1000000;
-constexpr std::size_t kKernelLatencyWarmupMessages = 2000;
-constexpr std::size_t kKernelLatencyMessages = 20000;
-constexpr std::size_t kKernelLatencyPacingNs = 100000;
 constexpr std::size_t kRounds = 5;
 constexpr std::size_t kTcpQueueCapacity = 65536;
 constexpr std::size_t kJournalQueueCapacity = 65536;
@@ -587,31 +584,6 @@ Scenario run_custom_tcp_one_consumer() {
   return scenario;
 }
 
-Scenario run_custom_tcp_kernel_latency() {
-  Scenario scenario{"custom_tcp_kernel_latency", "messages/s",
-                    "kernel_receive_ns_to_consumer", {0.0, 0, 0}, {}, {}, {}};
-  scenario.strings["transport"] = "IPv4_loopback_CustomTcp_epoll_paced";
-  scenario.strings["kernel_receive_time_source"] = "SO_TIMESTAMPNS";
-  scenario.numbers["consumer_count"] = 1;
-  scenario.numbers["pacing_ns"] = kKernelLatencyPacingNs;
-  for (std::size_t round = 0; round < kRounds; ++round) {
-    auto warmup = run_tcp_transfer(kKernelLatencyWarmupMessages, false, nullptr, false,
-                                   kKernelLatencyPacingNs);
-    auto measured = run_tcp_transfer(kKernelLatencyMessages, true, nullptr, false,
-                                     kKernelLatencyPacingNs);
-    if (measured.kernel_samples.size() != kKernelLatencyMessages) {
-      throw std::runtime_error("kernel receive timestamp missing on paced TCP path");
-    }
-    Round result = summarize_round(warmup.elapsed_ns, measured.elapsed_ns,
-                                   std::move(measured.kernel_samples),
-                                   kKernelLatencyMessages);
-    result.numbers["timestamped_messages"] = result.latency_samples;
-    result.numbers["pacing_ns"] = kKernelLatencyPacingNs;
-    scenario.rounds.push_back(std::move(result));
-  }
-  return scenario;
-}
-
 Scenario run_custom_tcp_journal() {
   Scenario scenario{"custom_tcp_journal", "messages/s",
                     "send_mono_ns_to_consumer_and_journal_accept",
@@ -957,10 +929,9 @@ struct ScenarioEntry {
   ScenarioRunner runner;
 };
 
-constexpr std::array<ScenarioEntry, 6> kScenarios{{
+constexpr std::array<ScenarioEntry, 5> kScenarios{{
     {"custom_decode", run_custom_decode},
     {"custom_tcp_one_consumer", run_custom_tcp_one_consumer},
-    {"custom_tcp_kernel_latency", run_custom_tcp_kernel_latency},
     {"custom_tcp_journal", run_custom_tcp_journal},
     {"dispatcher_three_fast_one_slow", run_dispatcher_three_fast_one_slow},
     {"journal_replay", run_journal_replay},

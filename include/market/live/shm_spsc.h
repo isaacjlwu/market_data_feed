@@ -44,7 +44,9 @@ inline std::runtime_error error(const std::string& operation, const std::string&
 }
 
 inline void spin_wait() noexcept {
-  constexpr int kPauseCount = 64;
+  // Skylake 起 PAUSE 约 140 周期，64 次在 2.8 GHz 下约 3.2 μs，
+  // 会直接叠加到 SHM 交接延迟上；缩到 8 次约 0.4 μs，代价是空转更频繁。
+  constexpr int kPauseCount = 8;
   for (int i = 0; i < kPauseCount; ++i) {
 #if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
