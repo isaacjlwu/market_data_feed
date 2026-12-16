@@ -168,8 +168,21 @@ inline std::optional<std::span<const std::uint8_t>> strip_l2_l3_l4(
   return packet.subspan(payload_offset, udp_len - kUdpHeaderSize);
 }
 
-// Build a full Ethernet/IPv4/UDP frame carrying `udp_payload`. UDP checksum is
-// zero (MoonGen/tcpreplay and most receivers accept that for UDP over IPv4).
+// RFC 1071 Internet checksum. A zero IPv4 header checksum is invalid on the
+// wire: L3-aware middleboxes (cloud VPC virtual routers do MAC/IP translation)
+// silently drop such frames, even though pcap readers and net_pcap accept them.
+inline std::uint16_t internet_checksum(const std::uint8_t* data, std::size_t len) {
+  std::uint32_t sum = 0;
+  for (std::size_t i = 0; i + 1 < len; i += 2)
+    sum += static_cast<std::uint32_t>((data[i] << 8) | data[i + 1]);
+  if (len & 1) sum += static_cast<std::uint32_t>(data[len - 1] << 8);
+  while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+  return static_cast<std::uint16_t>(~sum);
+}
+
+// Build a full Ethernet/IPv4/UDP frame carrying `udp_payload`. Both checksums
+// are computed: cloud VPC switches validate the IPv4 header (and often the UDP
+// pseudo-header) before forwarding, so leaving them zero black-holes the frame.
 inline std::vector<std::uint8_t> build_ethernet_ipv4_udp(
     const std::array<std::uint8_t, 6>& dst_mac,
     const std::array<std::uint8_t, 6>& src_mac,
@@ -194,16 +207,37 @@ inline std::vector<std::uint8_t> build_ethernet_ipv4_udp(
   write_u16_be(ip + 6, 0);               // flags/fragment
   ip[8] = 64;                            // TTL
   ip[9] = kIpProtoUdp;
-  write_u16_be(ip + 10, 0);              // header checksum (0 ok for tests)
+  write_u16_be(ip + 10, 0);              // header checksum placeholder
   write_u32_be(ip + 12, src_ip);
   write_u32_be(ip + 16, dst_ip);
+  write_u16_be(ip + 10, internet_checksum(ip, kIpv4HeaderSize));
   // UDP
   std::uint8_t* udp = ip + kIpv4HeaderSize;
   write_u16_be(udp + 0, src_port);
   write_u16_be(udp + 2, dst_port);
   write_u16_be(udp + 4, static_cast<std::uint16_t>(udp_len));
-  write_u16_be(udp + 6, 0);              // checksum
+  write_u16_be(udp + 6, 0);              // checksum placeholder
   std::copy(udp_payload.begin(), udp_payload.end(), udp + kUdpHeaderSize);
+  // UDP checksum over the IPv4 pseudo-header + UDP header + payload (RFC 768).
+  {
+    const std::uint8_t pseudo[12] = {
+        static_cast<std::uint8_t>(src_ip >> 24), static_cast<std::uint8_t>(src_ip >> 16),
+        static_cast<std::uint8_t>(src_ip >> 8),  static_cast<std::uint8_t>(src_ip),
+        static_cast<std::uint8_t>(dst_ip >> 24), static_cast<std::uint8_t>(dst_ip >> 16),
+        static_cast<std::uint8_t>(dst_ip >> 8),  static_cast<std::uint8_t>(dst_ip),
+        0, kIpProtoUdp,
+        static_cast<std::uint8_t>(udp_len >> 8), static_cast<std::uint8_t>(udp_len)};
+    std::uint32_t sum = 0;
+    for (std::size_t i = 0; i + 1 < sizeof(pseudo); i += 2)
+      sum += static_cast<std::uint32_t>((pseudo[i] << 8) | pseudo[i + 1]);
+    for (std::size_t i = 0; i + 1 < udp_len; i += 2)
+      sum += static_cast<std::uint32_t>((udp[i] << 8) | udp[i + 1]);
+    if (udp_len & 1) sum += static_cast<std::uint32_t>(udp[udp_len - 1] << 8);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    std::uint16_t cksum = static_cast<std::uint16_t>(~sum);
+    if (cksum == 0) cksum = 0xffff;      // 0 means "no checksum" for UDP
+    write_u16_be(udp + 6, cksum);
+  }
   return out;
 }
 
@@ -256,9 +290,8 @@ inline std::optional<TcpSegmentView> strip_l2_l3_tcp(std::span<const std::uint8_
   return seg;
 }
 
-// Build an Ethernet/IPv4/TCP frame carrying `tcp_payload`. Checksums are left
-// zero (sufficient for offline pcap construction; tcpreplay --fixcsum repairs
-// them on replay if needed).
+// Build an Ethernet/IPv4/TCP frame carrying `tcp_payload`. Both checksums are
+// computed so the frame survives L3-validating switches without --fixcsum.
 inline std::vector<std::uint8_t> build_ethernet_ipv4_tcp(
     const std::array<std::uint8_t, 6>& dst_mac,
     const std::array<std::uint8_t, 6>& src_mac,
@@ -280,6 +313,7 @@ inline std::vector<std::uint8_t> build_ethernet_ipv4_tcp(
   ip[9] = kIpProtoTcp;
   write_u32_be(ip + 12, src_ip);
   write_u32_be(ip + 16, dst_ip);
+  write_u16_be(ip + 10, internet_checksum(ip, kIpv4HeaderSize));
   std::uint8_t* tcp = ip + kIpv4HeaderSize;
   write_u16_be(tcp + 0, src_port);
   write_u16_be(tcp + 2, dst_port);
@@ -288,6 +322,24 @@ inline std::vector<std::uint8_t> build_ethernet_ipv4_tcp(
   tcp[12] = static_cast<std::uint8_t>(5 << 4);  // data offset = 5 (20 bytes), no flags
   write_u16_be(tcp + 14, 0xffff);               // window
   std::copy(tcp_payload.begin(), tcp_payload.end(), tcp + kTcpHeaderSize);
+  // TCP checksum over the IPv4 pseudo-header + TCP header + payload (RFC 793).
+  {
+    const std::uint8_t pseudo[12] = {
+        static_cast<std::uint8_t>(src_ip >> 24), static_cast<std::uint8_t>(src_ip >> 16),
+        static_cast<std::uint8_t>(src_ip >> 8),  static_cast<std::uint8_t>(src_ip),
+        static_cast<std::uint8_t>(dst_ip >> 24), static_cast<std::uint8_t>(dst_ip >> 16),
+        static_cast<std::uint8_t>(dst_ip >> 8),  static_cast<std::uint8_t>(dst_ip),
+        0, kIpProtoTcp,
+        static_cast<std::uint8_t>(tcp_len >> 8), static_cast<std::uint8_t>(tcp_len)};
+    std::uint32_t sum = 0;
+    for (std::size_t i = 0; i + 1 < sizeof(pseudo); i += 2)
+      sum += static_cast<std::uint32_t>((pseudo[i] << 8) | pseudo[i + 1]);
+    for (std::size_t i = 0; i + 1 < tcp_len; i += 2)
+      sum += static_cast<std::uint32_t>((tcp[i] << 8) | tcp[i + 1]);
+    if (tcp_len & 1) sum += static_cast<std::uint32_t>(tcp[tcp_len - 1] << 8);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    write_u16_be(tcp + 16, static_cast<std::uint16_t>(~sum));
+  }
   return out;
 }
 
