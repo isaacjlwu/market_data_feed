@@ -517,7 +517,7 @@ sudo ./scripts/bench_env.sh restore   # powersave + balance_performance + C-stat
 | 结果（3 轮有效平均） | p50 **5.19 µs**、p99 **11.87 µs**、p999 **29.9 µs**、max **71.699 µs** |
 | 数据质量 | `ticks=199,736 / 199,735 / 200,000`，`decode_errors=0`、`imissed=0`、`ierrors=0` |
 
-另外 2 轮未纳入：`--capacity 262144` 只够一趟，未重启进程导致 `dropped_full≈137k`、样本只覆盖每趟前 31%。逐轮数据、异常分析（含 `seq_missing` 假阳性）与复现命令见 `BENCHMARK.md` §8.8.10。
+另外 2 轮未纳入：`--capacity 262144` 只够一趟，未重启进程导致 `dropped_full≈137k`、样本只覆盖每趟前 31%。完整测试报告（环境配置、异常分析与复现命令）见 `REPORT_DPDK_LATENCY_2026-12-17.md`，结论摘要见 `BENCHMARK.md` §8.8.10。
 
 ## 5. 边界与未实现
 

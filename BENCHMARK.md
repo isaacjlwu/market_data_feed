@@ -4,88 +4,20 @@
 
 ---
 
-## 交接速览（Handoff：新会话从这里开始读）
-
-**要做什么**：在**两台物理机**上跑完 DPDK 路径的行情接入延迟基准——发送机用 pktgen-dpdk（或 tcpreplay）回放 MoldUDP64/ITCH pcap，接收机用 `dpdk_md_feed` 收包、解码、写 SHM，并输出 `published_mono_ns - wire_arrival_mono_ns` 的 **P50/P99/P999**。SDK 路径（CTP 回放 + eBPF）是另一条对照线，口径相同，见 §8.6。
-
-**当前状态**：代码全部完成并在本机验证；缺的只有物理机上的真实数字。
-
-| 已就绪 | 位置 / 证据 |
-| --- | --- |
-| 录制行情（1 小时 / 18.9 万条 tick，pcap 196.8 MB） | `recordings/session10/`，§8.4.1 |
-| CTP 回放工具链（pcap→帧流→TCP 回放桥） | §8.6，`extract_ctp_frames` / `ctp_replay_bridge` |
-| ITCH→MoldUDP64→pcap（真实 8.25 GB 源，往返校验一致） | §8.7 |
-| DPDK 接收端（libdpdk 23.11.7 编译通过；`net_pcap` 灌 4125 包 → 20 万条 tick、0 解码错误） | §8.8.8 |
-| 发送端（pktgen-dpdk 部署 + pcap 回放 + 配置文件） | §8.8.6，`scripts/pktgen/*.cmd` |
-| 主机调优（THP/C-state/频率/IRQ/SMT）与绑卡防呆 | §8.11、§8.12、`scripts/*.sh` |
-| oms T2O 分桶（`t2o_sdk_kernel` / `t2o_dpdk_hardware`） | §8.9 |
-
-**接下来按顺序执行**（详细命令在 §8.13 Runbook，可直接照抄）：
-
-1. 两台机器装依赖 + 跑 `bench_host_tune.sh`；
-2. 接收机 ≥2 张网卡时用 `dpdk_bind_nic.sh` 绑第二张卡（**单网卡一律不绑**）；
-3. 发送机生成 pcap，`--dst-ip/--dst-mac/--dst-port` 指向接收机；
-4. 接收机起 `dpdk_md_feed`（需要 T2O 时再起 oms 三进程）；
-5. 发送机 pktgen `set 0 rate 10` 起步，逐级加；
-6. 收 `latency_ns p50/p99/p999` 到 CSV，按 §8.13.8 的模板出表。
-
-**SDK 对照线**（同一台接收机上跑，口径一致）：下午录好的 `recordings/session10/` 直接可用——按 §8.14.6 跨机回放（`ctp_replay_bridge` → `openctp_md` → `sdk_ingress_latency`），出 `t2o_sdk_kernel` / `latency_ns`，最后与 DPDK 的 `latency_ns` 合并成对比表（§8.14.8 有口径自查表）。
-
-**验收判据**（不满足就不算跑通）：`timesync_enable=ok`、`rx_offload_timestamp=yes`、`no_hw_ts=0`、`decode_errors=0`、`dropped_full=0`、`count` 持续增长。
-
-**三个最容易踩的坑**：① 单网卡/管理网卡绑 vfio → SSH 失联（§8.8.4 告警）；② pktgen tag 与 libdpdk 版本不匹配 → 编不过（§8.8.6）；③ 云主机 virtio 网卡无 `Hardware Receive` → 延迟数据无效。
-
-**文档导航**
+## 文档导航
 
 | 想做什么 | 看哪节 |
 | --- | --- |
-| 照抄执行全流程 | **§8.13 Runbook**（含收数、判据、故障、交接清单） |
-| 一次性装好机器（依赖+大页+调优） | §8.2、§8.11（调优）、§8.12（绑核/NUMA） |
+| 照抄执行全流程（装机器 → 绑卡 → 打流 → 收数） | **§8.13 Runbook** |
+| 一次性装好机器（依赖 + 大页 + 调优） | §8.2、§8.11、§8.12 |
 | 绑卡 / 解绑 / 救回 SSH | §8.8.4（`scripts/dpdk_bind_nic.sh`） |
-| 发送端（pktgen / tcpreplay） | §8.8.6（含版本对齐、配置文件） |
-| 接收端启动与读数判据 | §8.8.5、§8.8.7、§8.8.9；实测结果 §8.8.10 |
+| 发送端（pktgen / tcpreplay） | §8.8.6 |
+| 接收端启动与读数判据 | §8.8.5、§8.8.7、§8.8.9 |
+| 云开发机实测结果与完整环境 | §8.8.10，独立报告 `REPORT_DPDK_LATENCY_2026-12-17.md` |
 | 无网卡时验证接收端逻辑 | §8.8.8（`--vdev=net_pcap0`） |
-| SDK 对照链路（录制/回放/eBPF） | §8.14（用下午的 OpenCTP 录制出 SDK 延迟）、§8.4、§8.5、§8.6 |
+| SDK 对照链路（录制/回放/eBPF） | §8.14、§8.4、§8.5、§8.6 |
 | oms T2O 分模式统计 | §8.9 |
 | 已知边界与风险 | §9 |
-
----
-
-## 状态与本机验证（Status）
-
-> 本机已装 `libdpdk 23.11.7` 并用 DPDK 自带 `net_pcap` 虚拟设备跑通"解码 → 写 SHM"；但**没有支持硬件 RX 时间戳的物理网卡**，故真实链路延迟数字仍需在租用物理机上按 §8.13 跑出来。
-
-### 已完成 + 本机验证通过
-
-| 任务 | 产物 | 本机验证 |
-|------|------|----------|
-| 共享契约 §2 | `NormalizedTick` 新增 `wire_arrival_mono_ns` / `arrival_mode`；`live::ArrivalMode` | market_data_feed 19/19、oms 15/15 全绿 |
-| 任务三（ITCH→pcap） | `apps/itch_to_moldudp_pcap` + `include/market/dpdk/moldudp_codec.h` + `itch_file.h` | 真实 8GB 文件 20w 条 → 4125 包，`verify:true`；tcpdump 可读；`moldudp_tests` PASS |
-| 任务四（DPDK 解码正确性） | `include/market/dpdk/dpdk_md_pipeline.h` + `tests/dpdk_decode_tests.cpp` | 真实 ITCH 前 10w 条：直接解析 vs MoldUDP64→解码管线 **逐字节一致**，bad_length=0 |
-| 任务四（DPDK 接收端） | `apps/dpdk_md_feed.cpp`（门控 `MD_BUILD_DPDK=ON`，需 libdpdk） | **已编译 + 已实跑**：libdpdk 23.11.7 编译通过；`net_pcap` 虚拟设备灌入 4125 包 → **200,000 条 tick、`decode_errors=0`**；硬件时间戳分位数需物理网卡（§8.8） |
-| 任务五（oms T2O 分模式） | `oms/eBPF_utils`：新增 `T2O_SdkKernel`/`T2O_DpdkHardware` 分桶 + DPDK 自戳快速路径 | `protocol_tests`（含新增 DPDK 快速路径用例）+ `shm_observer_tests` PASS；oms 核心 15/15 PASS |
-| 任务二（CTP 回放） | `apps/extract_ctp_frames` + `apps/ctp_replay_bridge` + `include/market/ctp_replay/*.h` | `ctp_replay_tests`：乱序+重复段重组 200B 精确还原（gaps=0），loopback 65536B 按序送达 |
-| 任务六（SDK ingress eBPF） | `ebpf/md_ingress.bpf.c` + `apps/sdk_ingress_latency.cpp`（门控 `MD_BUILD_SDK_INGRESS_BPF=ON`，需 clang+libbpf）+ `include/market/bench/ingress_latency.h` | `sdk_ingress_tests`：ordinal/time-proximity 匹配 + 分位数正确性 PASS |
-| 任务一（录制） | `scripts/record_openctp_md.sh` → `recordings/session3/`（单合约）、`recordings/session10/`（9,379 合约） | **已实跑**：session3 登录+订阅成功，219 包 / 100704B 载荷；session10 覆盖 829 期货 + 8,550 近月期权（`ok=9343 rejected=36`），稳定 ~50 条/s、~51 KB/s（详见 §8.4.1） |
-| 回放正确性验证 | `scripts/verify_tcpreplay.sh` + `scripts/pcap_digest.py` | **已实跑**：tcpreplay 219→219 包、载荷 SHA-256 完全一致，`verify:true` |
-| CTP 流提取 | `build/bench/extract_ctp_frames` | **已实跑**：100370B、`gaps=0`、`duplicate_bytes=0`，可回放给 SDK |
-| 物理机部署/运行 | `scripts/bench_host_deploy.sh`、`scripts/bench_host_run.sh` | `bash -n` 通过；`--dry-run` 与 `run env` 本机实测可用 |
-| 物理机调优（§8.11） | `scripts/bench_host_tune.sh` | `bash -n` 通过；`--dry-run` 本机实测输出正确（16 核：bench 2-3，housekeeping 0,1,4-15） |
-| 绑卡防呆（§8.8.4） | `scripts/dpdk_bind_nic.sh` | `--list` 本机可用；单网卡场景实测被 `REFUSED`（NIC 总数 < 2），并打印 `--vdev=net_pcap` 替代方案 |
-| 发送端（DPDK 打流） | `pktgen-dpdk`（外部项目）；备选 `tcpreplay` | **tag 必须与宿主 libdpdk 对齐**：22.04→`pktgen-21.11.0`、24.04→`pktgen-23.11.0`，用 meson + `DPDK_CFLAGS` 构建（§8.8.6）；`tcpreplay` 回放正确性已在本机实跑（§8.5） |
-
-### 需在租用物理机执行（本机无依赖/硬件）
-
-1. **DPDK 接收端**：`cmake -DMD_BUILD_DPDK=ON` → `dpdk_md_feed`，绑定物理 NIC + `rte_eth_timesync_*`，用 `tcpreplay`/`pktgen-dpdk` 回放 §5 产物 pcap，读取 P50/P99/P999（命令见 §8.8）。
-2. **SDK ingress eBPF**：`cmake -DMD_BUILD_SDK_INGRESS_BPF=ON`（装 `clang` + `libbpf-dev`）→ `sudo sdk_ingress_latency --iface <dev> --dst-port 7171`。
-3. **SDK 端到端正确性**：`scripts/record_openctp_md.sh` 录 pcap → `extract_ctp_frames` 提流 → `ctp_replay_bridge` 回放 → `openctp_md`（`front_address` 指向 bridge）→ 校验 SHM 收到的 tick 与录制一致。
-4. **对比出数**：同一段行情分别走 SDK 与 DPDK，比较 `published - wire_arrival` 的 P50/P99/P999；oms T2O 看 `t2o_sdk_kernel` vs `t2o_dpdk_hardware` 两个分桶。
-5. **前置调优**：两端都先跑 `scripts/bench_host_tune.sh`（关 THP / 关 C-state / performance governor / 搬 IRQ / SMT 检查），否则几十 µs 的抖动会盖掉被测差异（§8.11）。
-
-### 已知非本次引入的问题（与本基准无关）
-
-- `oms/build-live-check`（`OMS_BUILD_OPENCTP=ON`）编译 `market_data_feed/third_party/wondertrader` 头时出现 `redefinition` 报错——这是 WTS 第三方头文件既有的包含守卫问题，在本次改动之前就存在；关闭 OpenCTP/WonderTrader 的干净构建（`build/bench`）与 eBPF_utils 构建均全绿，不受影响。
-- 本机 `market_data_feed` 工作区在本次开始前已有 39 个文件处于未完成重构的修改态（见 summary），已做最小修复使 15 个基线测试变绿；这些不是本次基准的目标改动，未触碰 WTS / ingest 业务代码。
 
 ---
 
@@ -110,7 +42,7 @@
 
 ```text
 SDK:  发送端(tcpreplay回放pcap) ──网线──▶ 接收端物理网卡 ──eBPF TC ingress打戳──▶ CTP SDK回调 ──▶ 解码归一化 ──▶ ShmWriter.try_push (终点)
-DPDK: 发送端(MoonGen回放pcap) ──网线──▶ 接收端物理网卡 ──DPDK RX ring + HW时间戳──▶ MoldUDP64/ITCH解码 ──▶ ShmWriter.try_push (终点)
+DPDK: 发送端(pktgen回放pcap) ──网线──▶ 接收端物理网卡 ──DPDK RX ring + HW时间戳──▶ MoldUDP64/ITCH解码 ──▶ ShmWriter.try_push (终点)
 ```
 
 **为什么终点统一在 `published_mono_ns` 而不是策略消费时刻**：本次对比的是**行情接入链路**（网卡 → 解析 → 写共享内存）的差异，策略/风控/OMS 属于下游共用路径，应剥离。`oms` 的 T2O 则从 `wire_arrival_mono_ns` 一直量到订单报文出口，覆盖全链路。
@@ -215,7 +147,7 @@ CTP 是有状态 TCP 协议，`tcpreplay` 直接注入原始 TCP 报文无法与
 
 **输入**：`/media/isaac/DATA/quant/study/kungfu/quant-resume-prep/lib/12302019.NASDAQ_ITCH50`（8.25GB，纯二进制消息流：每条 = 2 字节大端长度 + 消息体）。
 
-**目标**：封装成 MoldUDP64 UDP 报文并导出 pcap，MoonGen 加载后按速率回放。
+**目标**：封装成 MoldUDP64 UDP 报文并导出 pcap，供 pktgen-dpdk / tcpreplay 按速率回放。
 
 ### 5.1 封装规则（MoldUDP64 spec）
 
@@ -226,7 +158,7 @@ CTP 是有状态 TCP 协议，`tcpreplay` 直接注入原始 TCP 报文无法与
   - 随后 `MessageCount` 个消息块：每块 `MessageLength` 2 字节大端 + 消息体
 - 单包 payload 上限 ~1400 字节（留足 Ethernet+IP+UDP 头，避免分片）；按此上限打包，不足也发一包。
 - 每个 UDP 数据报封装：Ethernet（固定 src/dst MAC）+ IPv4（固定 src/dst IP，UDP 协议号 17）+ UDP（固定 src/dst 端口，校验和 0）+ MoldUDP64 payload。
-- pcap 全局头：链路类型 `LINKTYPE_ETHERNET`（1），时间戳精度微秒；每包记录原始长度 + 捕获长度 + 时间戳（可用录制原始间隔或等间隔，MoonGen 按 `--pps` 调速时忽略包时间戳）。
+- pcap 全局头：链路类型 `LINKTYPE_ETHERNET`（1），时间戳精度微秒；每包记录原始长度 + 捕获长度 + 时间戳（回放工具按目标速率发送时会忽略包时间戳）。
 
 ### 5.2 实现
 
@@ -238,7 +170,7 @@ CTP 是有状态 TCP 协议，`tcpreplay` 直接注入原始 TCP 报文无法与
 - 正确性校验：新增 `--verify` 模式（或 `tests/moldudp_tests.cpp`）：
   - 读回生成的 pcap，拆 Ethernet/IP/UDP → 拆 MoldUDP64 → 得到 ITCH 消息序列。
   - 与源文件对应区间的消息做**数量 + 逐字节哈希**比对，必须 100% 一致。
-- pcap 生成后，发送端用 `tcpreplay`（§8.8.6-A，免 DPDK）或 `pktgen-dpdk`（§8.8.6-B）按目标速率回放；MoonGen 已停更、与 DPDK ≥ 20 不兼容，只作为历史方案保留在 §8.8.6-C。
+- pcap 生成后，发送端用 `tcpreplay`（免 DPDK）或 `pktgen-dpdk` 按目标速率回放，见 §8.8.6。
 
 ---
 
@@ -331,7 +263,7 @@ sudo ./scripts/bench_host_tune.sh --bench-cores 2-3 --iface eth1
 ./scripts/bench_host_run.sh env
 ```
 
-`bench_host_deploy.sh` 参数：`--hugepages N`（2MiB 页数）、`--bench-cores 2-3`（busy-poll 核，传给调优脚本）、`--iface ethX`（顺带做网卡调优与硬件时间戳能力检查）、`--no-tune`（跳过调优）、`--moongen`（**已停用**，MoonGen 与 libdpdk ≥ 20 不兼容，脚本会跳过并提示改用 pktgen-dpdk）、`--skip-build`、`--dry-run`。
+`bench_host_deploy.sh` 参数：`--hugepages N`（2MiB 页数）、`--bench-cores 2-3`（busy-poll 核，传给调优脚本）、`--iface ethX`（顺带做网卡调优与硬件时间戳能力检查）、`--no-tune`（跳过调优）、`--moongen`（**已停用**，脚本会跳过并提示改用 pktgen-dpdk）、`--skip-build`、`--dry-run`。
 `bench_host_run.sh env` 会打印 `HugePages_Total/Free`、`dpdk-devbind.py --status`、每张网卡的 `ethtool -T`（`Hardware Receive` / `PTP Hardware Clock`），用于确认网卡是否支持硬件 RX 时间戳。
 
 手工等价命令（脚本不可用时）：
@@ -671,7 +603,7 @@ sudo ./scripts/bench_host_tune.sh --bench-cores 2-3 --iface eth1
 # 一键版（装依赖 + 大页 + 编译接收端；不加 --moongen）
 sudo ./scripts/bench_host_deploy.sh --hugepages 2048
 # 可选：--moongen 会克隆并编译 MoonGen，但它依赖 DPDK 17.11/18.02，与现在的 libdpdk 不兼容，
-#       多数情况会在 build.sh 失败；发送端优先用 tcpreplay（§8.8.6-A）或 pktgen-dpdk（§8.8.6-B）。
+#       多数情况会在 build.sh 失败；发送端优先用 pktgen-dpdk 或 tcpreplay（§8.8.6）。
 ```
 
 #### 8.8.2 编译接收端二进制
@@ -721,7 +653,7 @@ tcpdump -nn -r itch_200k.pcap -c 2
 
 `--dst-port` 必须与接收端 `--udp-port` 一致（接收端只认这个端口）。
 
-**下游接收端地址写在哪**：pcap 里存的是已经封好的完整 L2/L3/L4 帧，**目的 IP/MAC 在生成 pcap 时就定死了**，回放工具（tcpreplay / MoonGen）只是把帧原样发出去，不会改地址。所以：
+**下游接收端地址写在哪**：pcap 里存的是已经封好的完整 L2/L3/L4 帧，**目的 IP/MAC 在生成 pcap 时就定死了**，回放工具（tcpreplay / pktgen）只是把帧原样发出去，不会改地址。所以：
 
 | 字段 | 生成时指定 | 默认值 | 发给谁 |
 | --- | --- | --- | --- |
@@ -997,7 +929,7 @@ sudo tcpreplay -i eth0 --preload-pcap --mbps 1000 --loop 0 itch_full.pcap   # 0 
 sudo tcpreplay-edit -i eth0 --enet-dmac="$RX_MAC" --mbps 100 itch_200k.pcap # 临时换目的 MAC
 ```
 
-**MoonGen 不再使用**：它依赖 DPDK 17.11/18.02 的 `rte_eth_dev_count()`、旧 mbuf 布局与 LuaJIT 2.0，与 libdpdk ≥ 20 不兼容，`./build.sh` 基本必然失败；本基准改用 pktgen-dpdk（同属 DPDK 打流，兼容 23.11），历史命令仅保留在 §5 的说明里。
+发送端只用 pktgen-dpdk 或 tcpreplay。MoonGen 依赖 DPDK 17.11/18.02，与 libdpdk ≥ 20 不兼容，已弃用。
 
 发送端抖动只影响接收端看到的**突发性**（进而影响 P99/P999 中排队那部分），不改变 `wire_arrival` 的取点口径；先用 pktgen 低速率跑通取 P50，再逐步加 `rate` 压尾延迟。
 
@@ -1021,9 +953,9 @@ sudo tcpreplay-edit -i eth0 --enet-dmac="$RX_MAC" --mbps 100 itch_200k.pcap # �
 
 `p50/p99/p999` 单位是 ns，除以 1000 即 µs；把这条线和 SDK 侧 `sdk_ingress_latency` 的输出按同样口径（`published - wire_arrival`）相比较。
 
-#### 8.8.8 本机已实跑（无 DPDK 网卡时的功能验证）
+#### 8.8.8 无物理网卡时的功能验证（`--vdev=net_pcap0`）
 
-本机只有无线网卡，无法做硬件时间戳，但可以用 DPDK 自带的 `net_pcap` 虚拟设备把**整条解码→写 SHM 链路**跑通（软件 vdev 没有硬件时间戳，`no_hw_ts` 全量增长是正确行为）：
+用 DPDK 自带的 `net_pcap` 虚拟设备把**解码 → 写 SHM** 整条链路跑通。软件 vdev 不提供硬件时间戳，`no_hw_ts` 全量增长、`samples=0` 属于正确行为：
 
 ```bash
 # 200k 条 ITCH → 4125 包 pcap
@@ -1038,15 +970,7 @@ timeout -s TERM 12 build/dpdk/dpdk_md_feed \
   --capacity 262144 --drop-when-full 1
 ```
 
-实测输出（libdpdk 23.11.7）：
-
-```text
-[dpdk_md] port=0 queue=0 timesync_enable=unsupported rx_offload_timestamp=no
-[dpdk_md] clock offset (mono - nic) median=0 ns
-[dpdk_md] packets=4125 ticks=200000 decode_errors=0 no_hw_ts=4125 dropped_full=0 samples=0
-```
-
-即：4125 个 UDP 包解出 **200,000 条标准行情**、零解码错误、全部成功写入 SHM 队列；`samples=0` 是因为软件 vdev 不提供硬件时间戳（符合判据）。真实 P50/P99 必须在支持 PTP 的物理网卡上按 8.8.4–8.8.7 跑。
+实测：`packets=4125 ticks=200000 decode_errors=0 no_hw_ts=4125 dropped_full=0 samples=0`，即 4125 个 UDP 包解出 **200,000 条标准行情**、零解码错误、全部写入 SHM。该模式下的延迟（p50 4.83 µs）只用于逻辑自校验，真实链路结果见 §8.8.10。
 
 #### 8.8.9 常见故障
 
@@ -1072,6 +996,8 @@ sudo ./scripts/bench_host_run.sh dpdk -- --udp-port 6000 \
 ```
 
 #### 8.8.10 实测：DPDK 行情接收延迟（云开发机，2026-12-17）
+
+> 独立报告（含完整环境配置、异常分析与复现步骤）：`REPORT_DPDK_LATENCY_2026-12-17.md`。本节只保留结论级数据。
 
 **环境与口径**
 
@@ -1159,7 +1085,7 @@ ctest --test-dir build/bench --output-on-failure     # 2/2 PASS
 
 计数器：`t2o_sdk_completed` / `t2o_dpdk_completed`。DPDK tick 自带 `wire_arrival_mono_ns` 时关联器**直接完成** T2O，不再等 eBPF 抓包（DPDK 绕过内核，eBPF 抓不到）。
 
-### 8.10 本机验证记录（无 DPDK / 无 clang）
+### 8.10 本机功能验证记录
 
 | 项 | 命令 | 结果 |
 | --- | --- | --- |
@@ -1177,8 +1103,7 @@ ctest --test-dir build/bench --output-on-failure     # 2/2 PASS
 | 录制脚本 dry-run | `record_openctp_md.sh --dry-run` | 仅输出 front 地址，假密码零泄露 |
 | 摘要工具 | `pcap_digest.py` | session3 219 包；MoldUDP 样本 4125 包 / 5736034B |
 
-本机不具备、需物理机执行：DPDK 接收端编译运行（需 libdpdk）、硬件 RX 时间戳（本机 WiFi 网卡 `PTP Hardware Clock: none`）、eBPF 工具编译（需 clang + libbpf）。
-本机已完成：真实录制、tcpreplay 回放自环比对、CTP 流提取。
+本表是功能正确性验证；DPDK 接收端的真实延迟已在云开发机实跑（§8.8.10）。仍需物理网卡的是硬件 RX 时间戳口径，以及需要 clang + libbpf 的 eBPF 采集器编译。
 
 ### 8.11 物理机调优（延迟基准的前置条件）
 
@@ -1476,7 +1401,7 @@ SDK 侧对照同样口径（`published - wire_arrival`，起点来自 eBPF），
 - [ ] 若做端到端：oms 三进程在跑，`t2o_dpdk_hardware` 有分位数
 - [ ] SDK 对照（§8.14）：`ctp_stream.bin` 提取 `gaps=0`，回放桥起来后 `openctp_md` 打印 `login succeeded`
 - [ ] SDK 对照：`sdk_ingress_latency` 的 `matched` 持续增长、`alignment_mismatch=0`
-- [ ] 结果回填到本节汇总表 + §8.10 实跑证据表
+- [ ] 结果回填到本节汇总表 + §8.8.10（云开发机已有基线，物理机结果另记）
 
 ---
 
@@ -1582,12 +1507,7 @@ sudo build/bench/sdk_ingress_latency --iface eth1 --dst-port 17171 \
 latency_ns count=… min=… p50=… p99=… p999=… max=…
 ```
 
-```bash
-echo "window,count,min_ns,p50_ns,p99_ns,p999_ns,max_ns" > sdk_latency.csv
-grep -o 'count=[0-9]* min=[0-9]* p50=[0-9]* p99=[0-9]* p999=[0-9]* max=[0-9]*' /tmp/sdk_latency.log \
- | awk '{print NR","substr($1,7)","substr($2,5)","substr($3,5)","substr($4,5)","substr($5,6)","substr($6,5)}' \
- >> sdk_latency.csv
-```
+CSV 提取方式与 §8.13.8 相同，只需把 `LOG` 换成 `/tmp/sdk_latency.log`。
 
 判据：`matched` 持续增长、`alignment_mismatch=0`、`unmatched` 不随时间上涨；`openctp_md` 日志出现 `login succeeded` 与 `subscription responses complete: ok=<N> rejected=0`，且 SHM 里 tick 数与录制量级一致。
 
@@ -1613,4 +1533,4 @@ grep -o 'count=[0-9]* min=[0-9]* p50=[0-9]* p99=[0-9]* p999=[0-9]* max=[0-9]*' /
 - **DPDK 硬件时间戳时钟域**：NIC PTP 时钟与 `CLOCK_MONOTONIC` 的偏移需启动校准；无 PTP 同步时自由运行时钟有漂移，测试窗口应控制在秒级并周期性重校（`--recalibrate-sec`），或启用 PTP。
 - **凭据安全**：所有脚本不读取、不回显账号/密码/地址；`record_openctp_md.sh` 只 grep `front_address` 一行，`bench_host_run.sh` 把配置原样透传给 `openctp_md`。
 - **ABI 联动**：`NormalizedTick` 增字段后 `market_data_feed` 与 `oms` 必须同时重编译，旧 SHM 队列文件需 `shm_unlink` 清理。
-- **本机限制**：本机已装 `libdpdk 23.11.7` 并编译通过 `dpdk_md_feed`，用 `net_pcap` 虚拟设备跑通"解码 → 写 SHM"（§8.8.8）；但 WiFi 网卡没有硬件 RX 时间戳，真实 P50/P99 仍需在租用物理机上测量。录制、tcpreplay 回放验证、CTP 流提取已在本机实跑通过（§8.10）。
+- **环境限制**：云开发机的接收网卡是 virtio，无 PTP 与硬件 RX 时间戳，实测结果（§8.8.10）的起点是用户态软件戳，**不能**与“网卡物理到达”口径混表；硬件时间戳口径仍需在支持 PTP 的物理机上按 §8.13 测量。
