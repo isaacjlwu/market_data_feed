@@ -1077,13 +1077,21 @@ sudo ./scripts/bench_host_run.sh dpdk -- --udp-port 6000 \
 
 | 项目 | 值 |
 | --- | --- |
-| 机器 | 云开发机，32 vCPU，单 NUMA |
-| 接收网卡 | virtio-pci `0000:00:05.0`（`igb_uio`，IOVA=PA），**无 PTP / 无硬件 RX 时间戳** |
+| 机器 | 云开发机（KVM），32 vCPU = 16 核 × 2 SMT，1 socket / 1 NUMA |
+| CPU | AMD EPYC 9754 128-Core Processor；VM 内无 cpufreq，调频/C-state 由下面启动参数固定 |
+| 内核 | Linux 6.8.0-138-generic |
+| 启动参数 | `skew_tick=1 transparent_hugepage=never isolcpus=0-30 nohz_full=0-30 rcu_nocbs=0-30 intel_idle.max_cstate=1 intel_pstate=disable processor.max_cstate=1 amd_iommu=on iommu=pt` |
+| 核隔离 / 绑核 | 0–30 隔离（`isolcpus` + `nohz_full` + `rcu_nocbs`），**31 留给内核/SSH**；接收端主 lcore = **0**（忙轮询），`-l 0 --main-lcore 0` |
+| 大页 | 8192 × 2 MiB = 16 GiB 预留；接收端 `-m 1024` |
+| THP | `never` |
+| memlock | 8,051,652 KB（约 7.7 GiB） |
+| 编译器 | GCC 13.3.0，`-O3 -DNDEBUG`，C++20 |
+| DPDK | libdpdk 23.11.0；网卡绑 `igb_uio`，EAL 强制 `IOVA mode 'PA'` |
+| 接收网卡 | virtio-pci `0000:00:05.0`（MAC `52:54:00:4f:75:7d`），**无 PTP / 无硬件 RX 时间戳** |
 | 时间戳 | `--sw-timestamp 1`：`timesync_enable=unsupported`、`rx_offload_timestamp=no` |
-| 收包核 | lcore 0（`isolcpus=0-30 nohz_full=1-30`，31 留给内核/SSH） |
 | 队列 | 单 RX 队列、单 lcore 忙轮询（该 virtio 口不支持 RSS flow type） |
-| 接收端参数 | `--capacity 262144 --nb-rxd 4096 --drop-when-full 1 --recalibrate-sec 0`，SHM 预热开启 |
-| 发送端 | pktgen-dpdk 23.10.2 pcap 模式，回放 `itch_200k.pcap`（**4125 包 = 200,000 条 ITCH**） |
+| 接收端参数 | `--capacity 262144 --nb-rxd 4096 --drop-when-full 1 --recalibrate-sec 0 --stats-interval-sec 1`，SHM 预热开启 |
+| 发送端 | 另一台云主机，pktgen-dpdk 23.10.2（DPDK 23.11.0），pcap 模式回放 `itch_200k.pcap`（**4125 包 = 200,000 条 ITCH**） |
 | 终点 | 归一化行情写入 `/quant_live_ticks_v1`（`published_mono_ns`） |
 
 **口径**：`latency_ns = published_mono_ns - wire_arrival_mono_ns`，`wire_arrival` 在 `rte_eth_rx_burst()` 返回后由用户态打戳。即**轮询 → 写共享内存**的耗时，**不含** virtio/tap 投递与线路传输，不能与硬件时间戳（“网卡到达”）口径直接比较。

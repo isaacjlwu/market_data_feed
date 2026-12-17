@@ -509,7 +509,8 @@ sudo ./scripts/bench_env.sh restore   # powersave + balance_performance + C-stat
 
 | 项目 | 值 |
 | --- | --- |
-| 环境 | 云开发机，32 vCPU，单 NUMA；virtio-pci 网卡（`igb_uio`，无 PTP/硬件时间戳） |
+| 环境 | 云开发机，32 vCPU（AMD EPYC 9754，16 核×2 SMT），Linux 6.8.0-138，单 NUMA；virtio-pci 网卡（`igb_uio`，无 PTP/硬件时间戳） |
+| 隔离与绑核 | `isolcpus=0-30 nohz_full=0-30 rcu_nocbs=0-30`，收包 lcore 0 忙轮询，31 留给内核/SSH；8192×2 MiB 大页、THP=never |
 | 时间戳 | 软件戳（`--sw-timestamp 1`），起点 = `rte_eth_rx_burst()` 返回时刻 |
 | 测量口径 | 轮询 → 归一化行情写入共享内存（`published - wire_arrival`）；不含 virtio/tap 投递与线路传输 |
 | 负载 | pktgen-dpdk pcap 回放，4125 包 = 200,000 条 ITCH，单 RX 队列 / 单 lcore 忙轮询 |
