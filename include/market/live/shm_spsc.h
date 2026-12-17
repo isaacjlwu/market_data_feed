@@ -142,6 +142,17 @@ class ShmWriter final : private shm_detail::Mapping<T> {
     return true;
   }
 
+  // Fault in every page of the mapping up front. A fresh tmpfs mapping is
+  // populated lazily, so without this the first pass over the ring absorbs one
+  // minor fault per page, which shows up as a long tail on push latency.
+  void warm() noexcept {
+    std::size_t page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    if (page == 0) page = 4096;
+    volatile std::uint8_t* p = reinterpret_cast<volatile std::uint8_t*>(this->base_);
+    const std::size_t bytes = this->bytes_;
+    for (std::size_t offset = 0; offset < bytes; offset += page) p[offset] = p[offset];
+  }
+
   void push(const T& value) {
     while (!try_push(value)) std::this_thread::yield();
   }

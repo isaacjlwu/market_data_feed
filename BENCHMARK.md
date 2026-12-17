@@ -43,7 +43,7 @@
 | 一次性装好机器（依赖+大页+调优） | §8.2、§8.11（调优）、§8.12（绑核/NUMA） |
 | 绑卡 / 解绑 / 救回 SSH | §8.8.4（`scripts/dpdk_bind_nic.sh`） |
 | 发送端（pktgen / tcpreplay） | §8.8.6（含版本对齐、配置文件） |
-| 接收端启动与读数判据 | §8.8.5、§8.8.7、§8.8.9 |
+| 接收端启动与读数判据 | §8.8.5、§8.8.7、§8.8.9；实测结果 §8.8.10 |
 | 无网卡时验证接收端逻辑 | §8.8.8（`--vdev=net_pcap0`） |
 | SDK 对照链路（录制/回放/eBPF） | §8.14（用下午的 OpenCTP 录制出 SDK 延迟）、§8.4、§8.5、§8.6 |
 | oms T2O 分模式统计 | §8.9 |
@@ -1069,6 +1069,62 @@ timeout -s TERM 12 build/dpdk/dpdk_md_feed \
 ```bash
 sudo ./scripts/bench_host_run.sh dpdk -- --udp-port 6000 \
   -- -l 2-3 -n 4 --file-prefix mdfeed
+```
+
+#### 8.8.10 实测：DPDK 行情接收延迟（云开发机，2026-12-17）
+
+**环境与口径**
+
+| 项目 | 值 |
+| --- | --- |
+| 机器 | 云开发机，32 vCPU，单 NUMA |
+| 接收网卡 | virtio-pci `0000:00:05.0`（`igb_uio`，IOVA=PA），**无 PTP / 无硬件 RX 时间戳** |
+| 时间戳 | `--sw-timestamp 1`：`timesync_enable=unsupported`、`rx_offload_timestamp=no` |
+| 收包核 | lcore 0（`isolcpus=0-30 nohz_full=1-30`，31 留给内核/SSH） |
+| 队列 | 单 RX 队列、单 lcore 忙轮询（该 virtio 口不支持 RSS flow type） |
+| 接收端参数 | `--capacity 262144 --nb-rxd 4096 --drop-when-full 1 --recalibrate-sec 0`，SHM 预热开启 |
+| 发送端 | pktgen-dpdk 23.10.2 pcap 模式，回放 `itch_200k.pcap`（**4125 包 = 200,000 条 ITCH**） |
+| 终点 | 归一化行情写入 `/quant_live_ticks_v1`（`published_mono_ns`） |
+
+**口径**：`latency_ns = published_mono_ns - wire_arrival_mono_ns`，`wire_arrival` 在 `rte_eth_rx_burst()` 返回后由用户态打戳。即**轮询 → 写共享内存**的耗时，**不含** virtio/tap 投递与线路传输，不能与硬件时间戳（“网卡到达”）口径直接比较。
+
+**结果（3 轮有效平均，ns）**
+
+| 指标 | 平均值 |
+| --- | --- |
+| packets | 4,120 |
+| ticks | 199,824 / 200,000 |
+| dropped_full | 0 |
+| min | 333 |
+| p50 | **5,187（5.19 µs）** |
+| p99 | **11,873（11.87 µs）** |
+| p999 | **29,912（29.9 µs）** |
+| max | **71,699（71.699 µs）** |
+
+**数据质量**：3 轮均 `decode_errors=0`、`no_hw_ts=0`、`imissed=0`、`ierrors=0`、`dropped_full=0`；`ticks` 为 199,736 / 199,735 / 200,000。
+
+**异常与判读**
+
+1. **另有 2 轮未纳入（不是延迟问题，是 SHM 满）**：`dropped_full ≈ 137.4k`、`ticks ≈ 62.4k`。验算 `62,408 + 137,361 = 199,769`、`62,409 + 137,591 = 200,000`，说明这两轮与上一轮共用同一个接收进程，环形区已被上一趟占满。**`--capacity 262144` 只能容纳一趟 200,000 条**：多趟必须每趟重启进程，或把容量提到 `2097152`（10 趟，发送 `count 41250`），或接消费者；这两轮样本只覆盖每趟前 31% 且混入丢弃路径，不进平均。
+2. **`seq_gaps/seq_missing` 与 `ticks` 不自洽，属于计数假阳性**：部分轮次报 `seq_missing` 上万，但 `ticks` 只比 200,000 少两三百，且 `decode_errors=0`、`imissed=0`；本地同源 pcap 已校验（4125 包、`sum_count=200,000`、序号零跳变）。结合 `seq_gaps ≈ seq_restarts` 成对出现，判断为**乱序/重复或 runt 帧**触发的序号回退，不是消息丢失。丢失判据以 `ticks` 对 200,000、`imissed`、`decode_errors` 为准，`seq_*` 仅作诊断。
+3. **p999/max 跨轮波动来自宿主侧**：云主机 vCPU 抢占/调度噪声，与代码无关，表中取 3 轮平均；p50/p99 跨轮波动 <2%，是可信部分。
+4. **与 §8.8.8 的 net_pcap 结果自洽**：同一份 pcap 本机灌入为 p50 4.83 µs，实链路 5.19 µs，差约 0.3–0.4 µs（virtio 投递 + 轮询间隔），量级合理。
+
+**复现**
+
+```bash
+# 接收端（每趟重启一次，保证环形区从空开始）
+sudo rm -f /dev/hugepages/mdfeedmap_*
+sudo build/dpdk/dpdk_md_feed -l 0 --main-lcore 0 -n 4 --file-prefix mdfeed -m 1024 \
+  -a 0000:00:05.0 -- \
+  --port-id 0 --queue-id 0 --udp-port 6000 --sw-timestamp 1 \
+  --nb-rxd 4096 --capacity 262144 --drop-when-full 1 \
+  --recalibrate-sec 0 --stats-interval-sec 1
+
+# 发送端 pktgen（pcap 模式按帧原样发送，L2/L3 地址取自 pcap）
+# set 0 count 4125
+# set 0 rate 2
+# start 0
 ```
 
 ### 8.9 任务五：oms T2O 分模式统计

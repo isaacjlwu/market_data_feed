@@ -135,6 +135,9 @@ struct AppConfig {
   // the burst comes back, so latency samples exist; the measurement then starts
   // at poll time, not on the wire.
   bool sw_timestamp{false};
+  // Diagnostic: time decode / projection / SHM push separately. Adds two
+  // clock reads per tick, so it inflates the measured latency slightly.
+  bool stage_timing{false};
 };
 
 // Per-packet NIC RX timestamp plumbing.
@@ -237,18 +240,57 @@ struct LatencyWindow {
   std::uint64_t decode_errors{0};
   std::uint64_t no_hw_ts{0};
   std::uint64_t dropped_full{0};
+  // Port-level counters from rte_eth_stats_get(): packets the NIC/PMD dropped
+  // before rte_eth_rx_burst() could return them. Non-zero here means the
+  // receiver is overloaded and the latency samples cover only a subset of the
+  // replay, so the numbers must not be used as an ingest-latency result.
+  std::uint64_t hw_missed{0};
+  std::uint64_t hw_errors{0};
+  // Per-window MoldUDP64 continuity. gaps/missing > 0 means the stream skipped
+  // forward (packets lost before the decoder); restarts is a looped replay.
+  std::uint64_t seq_gaps{0};
+  std::uint64_t seq_missing{0};
+  std::uint64_t seq_restarts{0};
+  // Per-stage samples, only filled with --stage-timing. decode_ is per packet,
+  // project_/push_ are per tick; the extra clock reads inflate them slightly.
+  std::vector<std::int64_t> decode_ns;
+  std::vector<std::int64_t> moldudp_ns;
+  std::vector<std::int64_t> feed_ns;
+  std::vector<std::int64_t> project_ns;
+  std::vector<std::int64_t> push_ns;
 
   void add(std::int64_t latency_ns) { samples.push_back(latency_ns); }
+
+  static void print_stage(const std::string& tag, const char* name,
+                          std::vector<std::int64_t> values) {
+    if (values.empty()) return;
+    std::sort(values.begin(), values.end());
+    auto pct = [&](double p) {
+      const std::size_t idx = std::min<std::size_t>(
+          values.size() - 1, static_cast<std::size_t>(p * static_cast<double>(values.size())));
+      return values[idx];
+    };
+    std::printf("[%s] stage_ns %-8s count=%llu p50=%lld p99=%lld p999=%lld\n", tag.c_str(),
+                name, static_cast<unsigned long long>(values.size()),
+                static_cast<long long>(pct(0.50)), static_cast<long long>(pct(0.99)),
+                static_cast<long long>(pct(0.999)));
+  }
 
   void report(const std::string& tag) const {
     if (samples.empty()) {
       std::printf("[%s] packets=%llu ticks=%llu decode_errors=%llu no_hw_ts=%llu "
-                  "dropped_full=%llu samples=0\n",
+                  "dropped_full=%llu imissed=%llu ierrors=%llu "
+                  "seq_gaps=%llu seq_missing=%llu seq_restarts=%llu samples=0\n",
                   tag.c_str(), static_cast<unsigned long long>(rx_packets),
                   static_cast<unsigned long long>(ticks_published),
                   static_cast<unsigned long long>(decode_errors),
                   static_cast<unsigned long long>(no_hw_ts),
-                  static_cast<unsigned long long>(dropped_full));
+                  static_cast<unsigned long long>(dropped_full),
+                  static_cast<unsigned long long>(hw_missed),
+                  static_cast<unsigned long long>(hw_errors),
+                  static_cast<unsigned long long>(seq_gaps),
+                  static_cast<unsigned long long>(seq_missing),
+                  static_cast<unsigned long long>(seq_restarts));
       return;
     }
     std::vector<std::int64_t> s = samples;
@@ -260,16 +302,92 @@ struct LatencyWindow {
     };
     std::printf(
         "[%s] packets=%llu ticks=%llu decode_errors=%llu no_hw_ts=%llu "
-        "dropped_full=%llu "
+        "dropped_full=%llu imissed=%llu ierrors=%llu "
+        "seq_gaps=%llu seq_missing=%llu seq_restarts=%llu "
         "latency_ns count=%llu min=%lld p50=%lld p99=%lld p999=%lld max=%lld\n",
         tag.c_str(), static_cast<unsigned long long>(rx_packets),
         static_cast<unsigned long long>(ticks_published),
         static_cast<unsigned long long>(decode_errors),
         static_cast<unsigned long long>(no_hw_ts),
         static_cast<unsigned long long>(dropped_full),
+        static_cast<unsigned long long>(hw_missed),
+        static_cast<unsigned long long>(hw_errors),
+        static_cast<unsigned long long>(seq_gaps),
+        static_cast<unsigned long long>(seq_missing),
+        static_cast<unsigned long long>(seq_restarts),
         static_cast<unsigned long long>(s.size()), static_cast<long long>(s.front()),
         static_cast<long long>(pct(0.50)), static_cast<long long>(pct(0.99)),
         static_cast<long long>(pct(0.999)), static_cast<long long>(s.back()));
+    if (!decode_ns.empty()) {
+      print_stage(tag, "decode", decode_ns);
+      print_stage(tag, "moldudp", moldudp_ns);
+      print_stage(tag, "itch", feed_ns);
+      print_stage(tag, "project", project_ns);
+      print_stage(tag, "push", push_ns);
+    }
+  }
+};
+
+// Projects each decoded ITCH message straight into the SHM ring. The decoder
+// callback carries it, so the 1 KiB MarketEvent no longer round-trips through
+// an intermediate std::vector per datagram. Per-packet fields are refreshed by
+// begin_packet() before every decode().
+struct TickSink {
+  live::ShmWriter<live::NormalizedTick>* queue{nullptr};
+  LatencyWindow* win{nullptr};
+  std::uint64_t tick_counter{0};
+  std::int64_t callback_mono_ns{0};
+  std::int64_t wire_mono_ns{0};
+  live::ArrivalMode arrival{live::ArrivalMode::None};
+  bool count_latency{false};
+  bool drop_when_full{false};
+  bool stage_timing{false};
+  // Per-datagram sums, used to separate ITCH parsing from project+push in the
+  // stage report (both now happen inside decode()).
+  std::int64_t packet_project_ns{0};
+  std::int64_t packet_push_ns{0};
+
+  void begin_packet(std::int64_t callback_mono, std::int64_t wire_mono,
+                    live::ArrivalMode mode, bool count) noexcept {
+    callback_mono_ns = callback_mono;
+    wire_mono_ns = wire_mono;
+    arrival = mode;
+    count_latency = count;
+    packet_project_ns = 0;
+    packet_push_ns = 0;
+  }
+
+  void operator()(const md::MarketEvent& e) {
+    const std::uint64_t project_start = stage_timing ? mono_now_ns() : 0;
+    auto tick = md::dpdk::to_normalized(e, tick_counter, 0, callback_mono_ns,
+                                        wire_mono_ns, arrival);
+    if (stage_timing) {
+      const std::int64_t project_ns =
+          static_cast<std::int64_t>(mono_now_ns() - project_start);
+      win->project_ns.push_back(project_ns);
+      packet_project_ns += project_ns;
+    }
+    constexpr std::size_t kMaxAttempts = 10000;
+    for (std::size_t attempt = 0; attempt < kMaxAttempts; ++attempt) {
+      tick.published_mono_ns = static_cast<std::int64_t>(mono_now_ns());
+      if (queue->try_push(tick)) {
+        if (stage_timing) {
+          const std::int64_t push_ns =
+              static_cast<std::int64_t>(mono_now_ns()) - tick.published_mono_ns;
+          win->push_ns.push_back(push_ns);
+          packet_push_ns += push_ns;
+        }
+        ++win->ticks_published;
+        if (count_latency) win->add(tick.published_mono_ns - tick.wire_arrival_mono_ns);
+        break;
+      }
+      if (drop_when_full) {
+        ++win->dropped_full;
+        break;
+      }
+      if (attempt + 1 != kMaxAttempts) std::this_thread::yield();
+    }
+    ++tick_counter;
   }
 };
 
@@ -340,6 +458,8 @@ int main(int argc, char** argv) {
                        flag_value(app_argc, app_argv, "drop-when-full", "0") != "0";
   cfg.sw_timestamp = !flag_value(app_argc, app_argv, "sw-timestamp", "0").empty() &&
                      flag_value(app_argc, app_argv, "sw-timestamp", "0") != "0";
+  cfg.stage_timing = !flag_value(app_argc, app_argv, "stage-timing", "0").empty() &&
+                     flag_value(app_argc, app_argv, "stage-timing", "0") != "0";
 
   if (rte_eth_dev_count_avail() == 0)
     throw std::runtime_error("no DPDK ports available");
@@ -365,6 +485,14 @@ int main(int argc, char** argv) {
   if (::shm_unlink(cfg.queue_name.c_str()) != 0 && errno != ENOENT)
     throw std::runtime_error("shm_unlink " + cfg.queue_name + ": " + std::strerror(errno));
   live::ShmWriter<live::NormalizedTick> queue(cfg.queue_name, cfg.queue_capacity);
+  // Page-fault the whole ring once before receiving, so the first pass does not
+  // carry one minor fault per 4 KiB page in its push latency.
+  const auto warm_start = std::chrono::steady_clock::now();
+  queue.warm();
+  const auto warm_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - warm_start).count();
+  std::fprintf(stderr, "[dpdk_md] shm warm: capacity=%zu touched in %lld ms\n",
+               cfg.queue_capacity, static_cast<long long>(warm_ms));
 
   std::int64_t clock_offset = calibrate_clock_offset(cfg.port_id, 31);
   std::fprintf(stderr, "[dpdk_md] clock offset (mono - nic) median=%lld ns\n",
@@ -372,14 +500,16 @@ int main(int argc, char** argv) {
 
   md::dpdk::MoldudpItchDecoder decoder;
   LatencyWindow win;
-  std::uint64_t tick_counter = 0;
   auto last_calib = std::chrono::steady_clock::now();
   auto last_stats = std::chrono::steady_clock::now();
 
-  std::vector<md::MarketEvent> events;
-  decoder = md::dpdk::MoldudpItchDecoder(
-      [&](const md::MarketEvent& e) { events.push_back(e); });
-
+  TickSink sink;
+  sink.queue = &queue;
+  sink.win = &win;
+  sink.drop_when_full = cfg.drop_when_full;
+  sink.stage_timing = cfg.stage_timing;
+  decoder = md::dpdk::MoldudpItchDecoder([&sink](const md::MarketEvent& e) { sink(e); });
+  decoder.set_timing(cfg.stage_timing);
   std::fprintf(stderr,
                "[dpdk_md] running: port=%u queue=%u udp_port=%u queue=%s capacity=%zu\n",
                cfg.port_id, cfg.queue_id, cfg.udp_port, cfg.queue_name.c_str(),
@@ -388,6 +518,12 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "[dpdk_md] sw_timestamp=on (origin=poll, no wire time; "
                  "not comparable with hardware-timestamp runs)\n");
+  if (cfg.stage_timing)
+    std::fprintf(stderr,
+                 "[dpdk_md] stage_timing=on (decode/project/push split; "
+                 "adds 2 clock reads per tick, slight inflation)\n");
+
+  md::dpdk::MoldudpSeqStats last_seq{};
 
   while (g_stop.load() == 0) {
     struct rte_mbuf* bufs[32];
@@ -451,31 +587,24 @@ int main(int argc, char** argv) {
       const std::span<const std::uint8_t> frame(data, len);
       const auto udp = md::moldudp::strip_l2_l3_l4(frame);
       if (udp && md::moldudp::udp_dst_port(frame) == cfg.udp_port) {
-        events.clear();
+        sink.begin_packet(
+            callback_mono, wire_mono_ns,
+            have_hw_ts ? live::ArrivalMode::DpdkHardware
+                       : (have_sw_ts ? live::ArrivalMode::DpdkSoftware
+                                     : live::ArrivalMode::None),
+            have_hw_ts || have_sw_ts);
+        const std::uint64_t decode_start = cfg.stage_timing ? mono_now_ns() : 0;
         const auto ds = decoder.decode(*udp);
         if (ds.last_status != md::moldudp::MoldudpStatus::Ok) ++win.decode_errors;
-        for (const auto& e : events) {
-          auto tick = md::dpdk::to_normalized(
-              e, tick_counter, 0 /*instrument seq*/, callback_mono, wire_mono_ns,
-              have_hw_ts ? live::ArrivalMode::DpdkHardware
-                         : (have_sw_ts ? live::ArrivalMode::DpdkSoftware
-                                       : live::ArrivalMode::None));
-          constexpr std::size_t kMaxAttempts = 10000;
-          for (std::size_t attempt = 0; attempt < kMaxAttempts; ++attempt) {
-            tick.published_mono_ns = static_cast<std::int64_t>(mono_now_ns());
-            if (queue.try_push(tick)) {
-              ++win.ticks_published;
-              if (have_hw_ts || have_sw_ts)
-                win.add(tick.published_mono_ns - tick.wire_arrival_mono_ns);
-              break;
-            }
-            if (cfg.drop_when_full) {
-              ++win.dropped_full;
-              break;
-            }
-            if (attempt + 1 != kMaxAttempts) std::this_thread::yield();
-          }
-          ++tick_counter;
+        if (cfg.stage_timing) {
+          win.decode_ns.push_back(static_cast<std::int64_t>(mono_now_ns() - decode_start));
+          const auto& timing = decoder.last_timing();
+          win.moldudp_ns.push_back(static_cast<std::int64_t>(timing.moldudp_ns));
+          // feed_ns now covers ITCH parsing plus the project/push done inside
+          // the callback; subtract those to keep an "itch parse" figure.
+          const std::int64_t parse_ns = static_cast<std::int64_t>(timing.feed_ns) -
+                                        sink.packet_project_ns - sink.packet_push_ns;
+          win.feed_ns.push_back(parse_ns > 0 ? parse_ns : 0);
         }
       }
       rte_pktmbuf_free(m);
@@ -491,12 +620,31 @@ int main(int argc, char** argv) {
     if (cfg.stats_interval_sec > 0 &&
         std::chrono::duration_cast<std::chrono::seconds>(now - last_stats).count() >=
             cfg.stats_interval_sec) {
+      struct rte_eth_stats port_stats {};
+      if (rte_eth_stats_get(cfg.port_id, &port_stats) == 0) {
+        win.hw_missed = port_stats.imissed;
+        win.hw_errors = port_stats.ierrors;
+      }
+      const auto& seq = decoder.seq_stats();
+      win.seq_gaps = seq.gaps - last_seq.gaps;
+      win.seq_missing = seq.missing - last_seq.missing;
+      win.seq_restarts = seq.restarts - last_seq.restarts;
+      last_seq = seq;
       win.report("dpdk_md");
       win = LatencyWindow{};
       last_stats = now;
     }
   }
 
+  struct rte_eth_stats final_stats {};
+  if (rte_eth_stats_get(cfg.port_id, &final_stats) == 0) {
+    win.hw_missed = final_stats.imissed;
+    win.hw_errors = final_stats.ierrors;
+  }
+  const auto& final_seq = decoder.seq_stats();
+  win.seq_gaps = final_seq.gaps - last_seq.gaps;
+  win.seq_missing = final_seq.missing - last_seq.missing;
+  win.seq_restarts = final_seq.restarts - last_seq.restarts;
   win.report("dpdk_md_final");
   rte_eth_dev_stop(cfg.port_id);
   rte_eal_cleanup();

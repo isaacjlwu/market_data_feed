@@ -447,13 +447,20 @@ void ItchParser::clear_frame() {
   payload_.clear();
 }
 
+namespace {
+// Immutable default-constructed event. Assigning from it is equivalent to
+// `event = MarketEvent{}` but skips building a fresh 1 KiB temporary for every
+// message on the parse hot path.
+const MarketEvent kEventDefaults{};
+}  // namespace
+
 bool project_itch_message(const ItchMessage& message, MarketEvent& event) {
   const std::size_t expected = ItchParser::expected_message_size(message.type);
   if (!message.known || expected == 0 || message.message_length != expected) {
     return false;
   }
 
-  event = MarketEvent{};
+  event = kEventDefaults;
   event.protocol = Protocol::Itch;
   event.kind = EventKind::InstrumentState;
   event.continuity = Continuity::Strict;

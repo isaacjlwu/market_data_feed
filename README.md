@@ -503,11 +503,26 @@ sudo ./scripts/bench_env.sh restore   # powersave + balance_performance + C-stat
   --cpu 2 --consumer-cpu 3 --mlock --output evidence/best_quick/all.json
 ```
 
+### 4.6 DPDK 行情接收延迟（云开发机，2026-12-17）
+
+与 4.0–4.5 不是同一台机器，也不是同一口径（那几节是笔记本 loopback 微基准），**不能混表**。
+
+| 项目 | 值 |
+| --- | --- |
+| 环境 | 云开发机，32 vCPU，单 NUMA；virtio-pci 网卡（`igb_uio`，无 PTP/硬件时间戳） |
+| 时间戳 | 软件戳（`--sw-timestamp 1`），起点 = `rte_eth_rx_burst()` 返回时刻 |
+| 测量口径 | 轮询 → 归一化行情写入共享内存（`published - wire_arrival`）；不含 virtio/tap 投递与线路传输 |
+| 负载 | pktgen-dpdk pcap 回放，4125 包 = 200,000 条 ITCH，单 RX 队列 / 单 lcore 忙轮询 |
+| 结果（3 轮有效平均） | p50 **5.19 µs**、p99 **11.87 µs**、p999 **29.9 µs**、max **71.699 µs** |
+| 数据质量 | `ticks=199,736 / 199,735 / 200,000`，`decode_errors=0`、`imissed=0`、`ierrors=0` |
+
+另外 2 轮未纳入：`--capacity 262144` 只够一趟，未重启进程导致 `dropped_full≈137k`、样本只覆盖每趟前 31%。逐轮数据、异常分析（含 `seq_missing` 假阳性）与复现命令见 `BENCHMARK.md` §8.8.10。
+
 ## 5. 边界与未实现
 
 明确暂不支持的能力边界：
 
-- **内核旁路**：DPDK、Solarflare Onload、RDMA 路径未接入，当前为内核 UDP/TCP + POSIX 共享内存。
+- **内核旁路**：DPDK 接收端已提供（`apps/dpdk_md_feed.cpp`，实测见 §4.6 与 `BENCHMARK.md` §8.8）；Solarflare Onload、RDMA 路径未接入。
 - **真实外部服务**：CTP/OpenCTP/XTP、飞马、易盛、第三方 WebSocket/HTTP 行情缺少凭据与服务，仅做 SDK dry-run；ClickHouse/DolphinDB、Kafka/RabbitMQ/WebSocket 仅有契约与 mock。
 - **长稳验收**：24 小时稳态、72 小时满负荷、72 小时内存泄漏未执行。
 - **未达标性能项**：内部分发 p99/p999、SHM p999、3 倍风暴 p99、消费者扩展；30 分钟抖动与 1 小时稳态本轮只跑 60s 快速版，不能替代正式长稳。
